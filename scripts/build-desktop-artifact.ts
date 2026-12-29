@@ -3012,14 +3012,17 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
 ) {
   // A personal certificate signs like a Developer ID build but is not notarized.
   const macSigningEnabled = platform === "mac" && (signed || personalSigning);
+  // electron-builder falls back to its GitHub-safe name pattern for a '+' in the name, and that
+  // pattern drops the arch, so both architectures' updater manifests would point at one file.
+  const artifactVersion = version.replaceAll("+", "-");
   const buildConfig: Record<string, unknown> = {
     afterPack: (yield* Path.Path).join(yield* RepoRoot, "scripts/prepare-server-compile-cache.cjs"),
     appId: DESKTOP_APP_ID,
     productName: resolveDesktopProductName(version),
-    artifactName: "T3-Code-${version}-${arch}.${ext}",
+    artifactName: `T3-Code-${artifactVersion}-\${arch}.\${ext}`,
     // electron-builder's package.json normalization runs semver.clean, which drops +build
-    // metadata. Re-applying it keeps the fork marker in artifact names, the update manifest and
-    // Info.plist; CFBundleVersion stays numeric because it cannot carry build metadata.
+    // metadata. Re-applying it keeps the fork marker in the version and update manifest;
+    // CFBundleVersion stays numeric because it cannot carry build metadata.
     ...(version.includes("+")
       ? { extraMetadata: { version }, buildVersion: version.split("+")[0] }
       : {}),

@@ -466,6 +466,9 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       );
       assert.deepEqual(versioned.extraMetadata, { version: "0.1.20+yuzl" });
       assert.equal(versioned.buildVersion, "0.1.20");
+      // '+' is not a GitHub-safe file name character, and electron-builder's fallback safe name
+      // drops the arch, so artifact names must sanitize it themselves.
+      assert.equal(versioned.artifactName, "T3-Code-0.1.20-yuzl-${arch}.${ext}");
 
       const plain = yield* createBuildConfig(
         "mac",
@@ -478,6 +481,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       );
       assert.isUndefined(plain.extraMetadata);
       assert.isUndefined(plain.buildVersion);
+      assert.equal(plain.artifactName, "T3-Code-0.1.20-${arch}.${ext}");
     }),
   );
 

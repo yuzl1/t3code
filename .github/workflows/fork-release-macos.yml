@@ -519,8 +519,11 @@ jobs:
           fi
           # Fixed strings: the fork version carries '+' build metadata, which is a regex quantifier.
           grep -Fxq "version: ${VERSION}" "$manifest"
-          grep -Fq "T3-Code-${VERSION}-arm64.zip" "$manifest"
-          grep -Fq "T3-Code-${VERSION}-x64.zip" "$manifest"
+          # Artifact names swap '+' for '-' so electron-builder never falls back to its arch-less
+          # GitHub-safe name, which would point both architectures at the same file.
+          asset_version="${VERSION//+/-}"
+          grep -Fq "T3-Code-${asset_version}-arm64.zip" "$manifest"
+          grep -Fq "T3-Code-${asset_version}-x64.zip" "$manifest"
           shopt -s nullglob
           dmgs=(release-assets/*.dmg)
           zips=(release-assets/*.zip)
