@@ -206,6 +206,8 @@ export const resolveRemotePairingTarget = (input: {
   readonly pairingUrl?: string;
   readonly host?: string;
   readonly pairingCode?: string;
+  /** A credential minted directly by the host for this device, rather than typed by the user. */
+  readonly pairingCredential?: string;
 }): ResolvedRemotePairingTarget => {
   const pairingUrl = input.pairingUrl?.trim() ?? "";
   if (pairingUrl.length > 0) {
@@ -245,17 +247,17 @@ export const resolveRemotePairingTarget = (input: {
   }
 
   const host = input.host?.trim() ?? "";
-  const pairingCode = input.pairingCode?.trim() ?? "";
+  const credential = input.pairingCredential?.trim() ?? input.pairingCode?.trim() ?? "";
   if (!host) {
     throw new RemoteBackendUrlMissingError();
   }
   const normalizedHost = normalizeRemoteBaseUrl(host, "direct-host");
-  if (!pairingCode) {
+  if (!credential) {
     throw new RemotePairingCodeMissingError({ host: normalizedHost.host });
   }
 
   return {
-    credential: pairingCode,
+    credential,
     httpBaseUrl: toHttpBaseUrl(normalizedHost),
     wsBaseUrl: toWsBaseUrl(normalizedHost),
   };

@@ -45,6 +45,7 @@ import { Spinner } from "../ui/spinner";
 import { AnimatedHeight } from "../AnimatedHeight";
 import { environmentCatalog } from "~/connection/catalog";
 import {
+  connectNearby as connectNearbyAtom,
   connectPairing as connectPairingAtom,
   connectSshEnvironment as connectSshEnvironmentAtom,
 } from "~/connection/onboarding";
@@ -115,6 +116,7 @@ export function AddEnvironmentDialog({
   const desktopBridge = window.desktopBridge;
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const connectPairing = useAtomCommand(connectPairingAtom, { reportFailure: false });
+  const connectNearby = useAtomCommand(connectNearbyAtom, { reportFailure: false });
   const connectSshEnvironment = useAtomCommand(connectSshEnvironmentAtom, {
     reportFailure: false,
   });
@@ -254,19 +256,23 @@ export function AddEnvironmentDialog({
       (environment) => directEnvironmentKey(environment) === selectedDirectEnvironmentKey,
     ) ?? null;
   const handleAddDirectEnvironment = async () => {
-    if (selectedDirectEnvironment === null || savedBackendPairingCode.trim().length === 0) return;
+    if (selectedDirectEnvironment === null) return;
     const session = savedBackendSessionRef.current;
     setIsAddingSavedBackend(true);
     onErrorChange(null);
     const expected = routeTarget ?? prefill;
-    const result = await connectPairing({
-      host: selectedDirectEnvironment.httpBaseUrl,
-      pairingCode: savedBackendPairingCode.trim(),
-      tlsTrust: "pinned-host",
-      transport: selectedDirectEnvironment.transport,
-      expectedHostKeyFingerprint: selectedDirectEnvironment.hostKeyFingerprint,
-      ...(expected ? { expectedEnvironmentId: expected.environmentId } : {}),
-    });
+    const pairingCode = savedBackendPairingCode.trim();
+    const result =
+      pairingCode.length > 0
+        ? await connectPairing({
+            host: selectedDirectEnvironment.httpBaseUrl,
+            pairingCode,
+            tlsTrust: "pinned-host",
+            transport: selectedDirectEnvironment.transport,
+            expectedHostKeyFingerprint: selectedDirectEnvironment.hostKeyFingerprint,
+            ...(expected ? { expectedEnvironmentId: expected.environmentId } : {}),
+          })
+        : await connectNearby({ service: selectedDirectEnvironment });
     if (result._tag === "Failure") {
       if (session === savedBackendSessionRef.current && !isAtomCommandInterrupted(result)) {
         const error = squashAtomCommandFailure(result);
@@ -670,7 +676,10 @@ export function AddEnvironmentDialog({
     <div className="space-y-4">
       <div className="flex items-center justify-between gap-3">
         <p className="text-xs text-muted-foreground">
-          <T>Nearby Macs on this network, over USB, or using direct Wi-Fi.</T>
+          <T>
+            Nearby Macs on this network, over USB, or using direct Wi-Fi. Pick one to pair. USB
+            hosts pair on their own as soon as they are plugged in.
+          </T>
         </p>
         {isScanningDirectEnvironments ? <Spinner size="sm" /> : null}
       </div>
@@ -718,16 +727,21 @@ export function AddEnvironmentDialog({
       )}
       <label className="block">
         <span className="mb-1.5 block text-xs font-medium text-foreground">
-          <T>Pairing code</T>
+          <T>Pairing code (optional)</T>
         </span>
         <Input
           data-broadcast-field
           value={savedBackendPairingCode}
           onChange={(event) => setSavedBackendPairingCode(event.target.value)}
-          placeholder={gt`PAIRCODE`}
+          placeholder={gt`Optional, older hosts only`}
           disabled={isAddingSavedBackend}
           spellCheck={false}
         />
+        <span className="mt-1.5 block text-xs text-muted-foreground">
+          <T>
+            Nearby hosts pair without a code. Enter one only if this host runs an older T3 Code.
+          </T>
+        </span>
       </label>
       {directScanError || error ? (
         <Alert variant="error">
@@ -737,11 +751,7 @@ export function AddEnvironmentDialog({
       <Button
         variant="outline"
         className="w-full"
-        disabled={
-          isAddingSavedBackend ||
-          selectedDirectEnvironment === null ||
-          savedBackendPairingCode.trim().length === 0
-        }
+        disabled={isAddingSavedBackend || selectedDirectEnvironment === null}
         onClick={() => void handleAddDirectEnvironment()}
       >
         <PlusIcon className="size-3.5" />

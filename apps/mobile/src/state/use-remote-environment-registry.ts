@@ -27,6 +27,8 @@ import {
 import { serverEnvironment } from "./server";
 import { relayEnvironmentDiscovery } from "./relay";
 import { connectPairingUrl as connectPairingUrlCommand } from "../connection/onboarding";
+import { nearbyEnvironments } from "../connection/nearby";
+import type { DiscoveredEnvironmentService } from "@t3tools/client-runtime/connection";
 import { openAccount as openAccountSheet } from "../features/layout/account-presentation";
 
 const RELAY_REMOVAL_ACCOUNT_NOTE: Record<Discovery.RelayEnvironmentRegistration, string | Msg> = {
@@ -84,6 +86,24 @@ export async function pairEnvironment(
     return { ok: false, error: null };
   }
   return { ok: false, error: message };
+}
+
+/** Pairs with a host the nearby-device scan found, without a pairing code. */
+export async function pairNearbyEnvironment(
+  service: DiscoveredEnvironmentService,
+): Promise<PairingOutcome> {
+  const m = await getMessages();
+  const result = await runAtomCommand(appAtomRegistry, nearbyEnvironments.pair, service, {
+    reportFailure: false,
+  });
+  if (AsyncResult.isSuccess(result)) {
+    return { ok: true, error: null };
+  }
+  const error = Cause.squash(result.cause);
+  return {
+    ok: false,
+    error: errorDisplayMessage(error, m) ?? m(msg("Failed to pair with the nearby device.")),
+  };
 }
 
 const remoteEnvironmentProjections = createRemoteEnvironmentProjectionAtoms({

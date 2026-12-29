@@ -49,6 +49,12 @@ Free T3 Connect accounts can link up to **3 host machines** (phones and browsers
 - **Hosted web app (`app.t3.codes`)**: Requires an HTTPS endpoint (T3 Connect or Tailscale HTTPS). For plain HTTP on a LAN, open the direct pairing URL in a local browser or pair from the desktop/mobile app. For custom CAs on Android, install the CA certificate in Android security settings.
 - **Session lifetime**: Paired devices stay signed in while active; sessions unused for 30 days must re-pair.
 
+### Nearby machines
+
+A host that shows up on the same network, over a USB cable, or in direct Wi-Fi appears in **Add environment** in the desktop and web apps and under **Nearby devices** on mobile, so you do not have to type a pairing code. Pick it and connect; the host is trusted only after it proves its identity over the direct connection. A host that runs an older T3 Code still takes a pairing code in the same dialog.
+
+Plugging a host in over USB pairs it without a tap. A machine you already paired with connects again by itself whenever it reappears, including over Tailscale, and keeps reconnecting over whichever route works.
+
 ### Reach one machine several ways
 
 A host can have multiple routes (LAN, Tailscale, VPN, public URL, SSH, T3 Connect). T3 Code learns LAN and Tailscale routes from any host that has T3 Connect or network access on. It reconnects over the route that worked last, then moves to a higher-priority route once that one is connected, so switching never interrupts your session. Reorder or add routes in **Settings → Environments** (**Add route**).

@@ -31,6 +31,13 @@ import { verifyRemoteHostIdentity } from "./hostIdentity.ts";
 import * as ClientCapabilities from "../platform/capabilities.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
 import {
+  discoveredServiceRoute,
+  discoveredServiceTarget,
+  discoveredVerifiedEndpoint,
+  type DiscoveredEnvironmentService,
+} from "./discovery.ts";
+import { executeEnvironmentHttpRequest, makeEnvironmentHttpApiGroupClient } from "../rpc/http.ts";
+import {
   BearerConnectionCredential,
   BearerConnectionProfile,
   BearerConnectionRegistration,
@@ -62,6 +69,7 @@ import {
   connectionRouteId,
   connectionRoutes,
   credentialIdForRoute,
+  entryHostKeyFingerprint,
   isRelayLearnedRoute,
   routeEntry,
   signsInThroughConnect,
@@ -72,6 +80,8 @@ export interface PairingConnectionInput {
   readonly pairingUrl?: string;
   readonly host?: string;
   readonly pairingCode?: string;
+  /** A credential minted directly by the host for this device, rather than typed by the user. */
+  readonly pairingCredential?: string;
   readonly expectedEnvironmentId?: EnvironmentId;
   /** Fingerprint learned over Bonjour, a QR code, or an already paired route. */
   readonly expectedHostKeyFingerprint?: string;
@@ -90,6 +100,13 @@ export interface DirectPairingInput {
   readonly environmentId: EnvironmentId;
   /** A route T3 Connect found (`isRelayLearnedRoute`). */
   readonly routeId: string;
+}
+
+export interface NearbyPairingInput {
+  /** A verified `_t3code._tcp` host this device has not paired with yet. */
+  readonly service: DiscoveredEnvironmentService;
+  /** The name the host lists this device under; defaults to the client's device label. */
+  readonly label?: string;
 }
 
 export interface BearerConnectionUpdateInput {
@@ -123,6 +140,16 @@ export class ConnectionOnboarding extends Context.Service<
     readonly pairDirectly: (
       input: DirectPairingInput,
     ) => Effect.Effect<void, ConnectionAttemptError | Persistence.ConnectionPersistenceError>;
+    /**
+     * Pairs with a host found on the local network using a credential the host mints for this
+     * device over the verified direct connection, then saves the route to the same environment.
+     */
+    readonly pairNearby: (
+      input: NearbyPairingInput,
+    ) => Effect.Effect<
+      EnvironmentId,
+      ConnectionAttemptError | Persistence.ConnectionPersistenceError
+    >;
     readonly updateBearer: (
       input: BearerConnectionUpdateInput,
     ) => Effect.Effect<void, ConnectionAttemptError | Persistence.ConnectionPersistenceError>;
@@ -372,6 +399,127 @@ const registerPairingConnection = Effect.fn(
   const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
   const knownAddressOnly = input.expectedEnvironmentId === undefined;
   if (!(yield* registry.register(registration, { knownAddressOnly }))) {
+    return registration.target.environmentId;
+  }
+  yield* registry.setCompatibility(registration.target.environmentId, null);
+  yield* registry
+    .setEnabled(registration.target.environmentId, true)
+    .pipe(Effect.catchTags({ EnvironmentNotRegisteredError: () => Effect.void }));
+  return registration.target.environmentId;
+});
+
+const LOCAL_PAIRING_REQUEST_TIMEOUT_MS = 8_000;
+const LOCAL_PAIRING_VERIFY_TIMEOUT_MS = 6_000;
+
+function nearbyIdentityError() {
+  return new ConnectionBlockedError({
+    reason: "configuration",
+    ...translatableDetail(msg("This nearby host did not prove the identity it advertised.")),
+    hop: "server",
+  });
+}
+
+function nearbyPairingUnsupportedError(detail: string) {
+  return new ConnectionBlockedError({ reason: "unsupported", ...translatableDetail(detail) });
+}
+
+const pairNearbyConnection = Effect.fn("clientRuntime.connection.onboarding.pairNearby")(function* (
+  input: NearbyPairingInput,
+) {
+  const service = input.service;
+  const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+  const endpointHttpClient = yield* selectHttpClient(discoveredServiceTarget(service));
+  // The host must prove who it is before this device asks it for a credential.
+  const descriptor = yield* Effect.gen(function* () {
+    const descriptor = yield* fetchRemoteEnvironmentDescriptor({
+      httpBaseUrl: service.httpBaseUrl,
+      timeoutMs: LOCAL_PAIRING_VERIFY_TIMEOUT_MS,
+      hedge: false,
+    }).pipe(Effect.mapError(mapRemoteEnvironmentError));
+    if (descriptor.environmentId !== service.environmentId) {
+      return yield* differentMachineError(descriptor.label);
+    }
+    if (
+      descriptor.transportIdentity?.hostKeyFingerprint !== service.hostKeyFingerprint ||
+      descriptor.transportIdentity.tlsPort !== service.port
+    ) {
+      return yield* nearbyIdentityError();
+    }
+    yield* verifyRemoteHostIdentity({
+      httpBaseUrl: service.httpBaseUrl,
+      expectedEnvironmentId: service.environmentId,
+      expectedHostKeyFingerprint: service.hostKeyFingerprint,
+      timeoutMs: LOCAL_PAIRING_VERIFY_TIMEOUT_MS,
+    });
+    return descriptor;
+  }).pipe(Effect.provideService(HttpClient.HttpClient, endpointHttpClient));
+
+  const saved = (yield* SubscriptionRef.get(registry.entries)).get(service.environmentId);
+  const pinned = saved === undefined ? undefined : entryHostKeyFingerprint(saved);
+  if (pinned !== undefined && pinned !== service.hostKeyFingerprint) {
+    return yield* nearbyIdentityError();
+  }
+  if (saved !== undefined && pinned === service.hostKeyFingerprint) {
+    // Already paired: only this address is new, so merge it and let the supervisor reconnect.
+    yield* registry.applyVerifiedDiscoveredEndpoints({
+      environmentId: saved.target.environmentId,
+      endpoints: [discoveredVerifiedEndpoint(service)],
+    });
+    return saved.target.environmentId;
+  }
+
+  if (
+    descriptor.capabilities.localAutoPairing !== true ||
+    descriptor.capabilities.accessTokenRenewal !== true
+  ) {
+    return yield* nearbyPairingUnsupportedError(
+      msg("Update T3 Code on this environment to pair nearby devices without a code."),
+    );
+  }
+
+  const signer = yield* Effect.serviceOption(ManagedRelay.ManagedRelayDpopSigner);
+  if (Option.isNone(signer)) {
+    return yield* nearbyPairingUnsupportedError(
+      msg("This device cannot create the key this environment requires for nearby pairing."),
+    );
+  }
+  const presentation = yield* ClientCapabilities.ClientPresentation;
+  const label = input.label?.trim() || presentation.metadata.label?.trim() || undefined;
+  const pairingUrl = environmentEndpointUrl(service.httpBaseUrl, "/api/auth/local-pairing");
+  const proof = yield* signer.value.createProof({ method: "POST", url: pairingUrl }).pipe(
+    Effect.mapError(
+      () =>
+        new ConnectionBlockedError({
+          reason: "configuration",
+          ...translatableDetail(msg("Could not create the nearby pairing proof.")),
+        }),
+    ),
+  );
+  const issued = yield* Effect.gen(function* () {
+    const client = yield* makeEnvironmentHttpApiGroupClient(service.httpBaseUrl, "auth");
+    return yield* executeEnvironmentHttpRequest(
+      pairingUrl,
+      LOCAL_PAIRING_REQUEST_TIMEOUT_MS,
+      client.localPairing({
+        headers: { dpop: proof },
+        payload: label === undefined ? {} : { label },
+      }),
+    );
+  }).pipe(
+    Effect.mapError((error) => mapRemoteDpopEnvironmentError(error, "direct")),
+    Effect.provideService(HttpClient.HttpClient, endpointHttpClient),
+  );
+
+  const registration = yield* preparePairingRegistration({
+    host: service.httpBaseUrl,
+    pairingCredential: issued.credential,
+    expectedEnvironmentId: service.environmentId,
+    expectedHostKeyFingerprint: service.hostKeyFingerprint,
+    tlsTrust: service.tlsTrust,
+    transport: service.transport,
+    service: discoveredServiceRoute(service),
+  });
+  if (!(yield* registry.register(registration))) {
     return registration.target.environmentId;
   }
   yield* registry.setCompatibility(registration.target.environmentId, null);
@@ -872,6 +1020,14 @@ export const make = Effect.gen(function* () {
     pairDirectly: Effect.fnUntraced(
       function* (input) {
         return yield* pairDirectlyConnection(input);
+      },
+      Effect.provideService(EnvironmentRegistry.EnvironmentRegistry, registry),
+      Effect.provideService(ClientCapabilities.ClientPresentation, presentation),
+      Effect.provideService(HttpClient.HttpClient, httpClient),
+    ),
+    pairNearby: Effect.fnUntraced(
+      function* (input) {
+        return yield* pairNearbyConnection(input);
       },
       Effect.provideService(EnvironmentRegistry.EnvironmentRegistry, registry),
       Effect.provideService(ClientCapabilities.ClientPresentation, presentation),

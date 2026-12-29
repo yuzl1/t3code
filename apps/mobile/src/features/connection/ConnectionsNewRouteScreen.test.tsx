@@ -3,8 +3,10 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vite-plus/test";
 
-const { Children, harness } = vi.hoisted(() => ({
+const { Children, harness, nearbyStateAtom } = vi.hoisted(() => ({
   Children: ({ children }: { children?: ReactNode }) => <>{children}</>,
+  // A sentinel the atom mock recognizes, so the screen still imports its own module.
+  nearbyStateAtom: {},
   harness: {
     // The app-wide error slot other features (composer sends, branch refreshes) write to.
     pendingConnectionError: null as string | null,
@@ -42,7 +44,9 @@ vi.mock("@react-navigation/native", () => ({
   useNavigation: () => harness.navigation,
   useRoute: () => ({ name: "ConnectionsNew" }),
 }));
-vi.mock("@effect/atom-react", () => ({ useAtomValue: () => null }));
+vi.mock("@effect/atom-react", () => ({
+  useAtomValue: (atom: unknown) => (atom === nearbyStateAtom ? [] : null),
+}));
 vi.mock("@clerk/expo", () => ({ useAuth: () => ({ isLoaded: false, isSignedIn: false }) }));
 vi.mock("expo-camera", () => ({
   CameraView: () => null,
@@ -115,7 +119,11 @@ vi.mock("./devAutoConnect", () => ({
   devAutoConnectAttemptAtom: {},
   pairingLinksAllowed: () => __DEV__,
 }));
+vi.mock("../../connection/nearby", () => ({
+  nearbyEnvironments: { stateValueAtom: nearbyStateAtom },
+}));
 vi.mock("../../state/use-remote-environment-registry", () => ({
+  pairNearbyEnvironment: vi.fn(async () => ({ ok: false, error: "" })),
   setPendingConnectionError: (message: string | null) => {
     harness.pendingConnectionError = message;
   },

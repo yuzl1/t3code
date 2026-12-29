@@ -4,6 +4,7 @@ export * from "./diagnosis.ts";
 export * as EnvironmentDiscovery from "./discovery.ts";
 export * as DirectDiscoverySource from "./directDiscovery.ts";
 export {
+  discoveredServiceKey,
   ENVIRONMENT_DISCOVERY_PROTOCOL_VERSION,
   ENVIRONMENT_DISCOVERY_SERVICE_TYPE,
   parseDiscoveredEnvironmentService,
@@ -23,6 +24,8 @@ export * from "./presentation.ts";
 export * as ProfileStore from "./profileStore.ts";
 export * from "./routes.ts";
 export { type RouteCheck } from "./driver.ts";
+export * as NearbyEnvironments from "./nearby.ts";
+export { type NearbyEnvironmentCandidate } from "./nearby.ts";
 export * as EnvironmentRegistry from "./registry.ts";
 // Flat so consumers' inferred types can name them.
 export { EnvironmentNotRegisteredError, PlatformEnvironmentRemovalError } from "./registry.ts";

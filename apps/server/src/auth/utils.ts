@@ -176,6 +176,24 @@ function readRemoteAddressFromSource(source: unknown): string | undefined {
 const isLoopbackIpAddress = (address: string): boolean =>
   (NodeNet.isIPv4(address) && address.startsWith("127.")) || address === "::1";
 
+const directTlsSocketMarker = Symbol("t3.directTlsSocket");
+
+interface DirectTlsSocket {
+  [directTlsSocketMarker]?: true;
+}
+
+/** Marks a socket the Direct TLS listener accepted, which plain listeners never share. */
+export function markDirectTlsSocket(socket: object): void {
+  (socket as DirectTlsSocket)[directTlsSocketMarker] = true;
+}
+
+/** Whether the request arrived over the Direct TLS listener rather than a proxy or plain HTTP. */
+export function isDirectTlsRequest(request: HttpServerRequest.HttpServerRequest): boolean {
+  if (!request.source || typeof request.source !== "object") return false;
+  const source = request.source as DirectTlsSocket & { readonly socket?: DirectTlsSocket };
+  return (source.socket ?? source)[directTlsSocketMarker] === true;
+}
+
 /**
  * Strictly inspects the connected peer. Forwarding headers never make a remote request local,
  * so desktop-only bootstrap credentials cannot be spent through a proxy or direct TLS.

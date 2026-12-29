@@ -26,7 +26,15 @@ import { SettingsScreen } from "../settings/components/SettingsScreen";
 import { AppText as Text, AppTextInput, type AppTextInputProps } from "../../components/ui/AppText";
 import { FrostedCutout } from "../../components/ui/FrostedCutout";
 import { buildPairingUrl, extractPairingUrlFromQrPayload, parsePairingUrl } from "./pairing";
-import { useRemoteConnections } from "../../state/use-remote-environment-registry";
+import {
+  discoveredServiceKey,
+  type NearbyEnvironmentCandidate,
+} from "@t3tools/client-runtime/connection";
+import { nearbyEnvironments } from "../../connection/nearby";
+import {
+  pairNearbyEnvironment,
+  useRemoteConnections,
+} from "../../state/use-remote-environment-registry";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { hasCloudPublicConfig } from "../cloud/publicConfig";
 import { CloudEnvironmentRows } from "./CloudEnvironmentRows";
@@ -103,6 +111,8 @@ function PairingForm({
   const [codeInput, setCodeInput] = useState(initialPairing.code);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [pairingNearbyKey, setPairingNearbyKey] = useState<string | null>(null);
+  const nearbyCandidates = useAtomValue(nearbyEnvironments.stateValueAtom);
   // The user's own edit or submit dismisses the dev auto-connect report.
   const [ownAttempt, setOwnAttempt] = useState(false);
   const autoConnect = autoConnectReport(
@@ -217,15 +227,91 @@ function PairingForm({
         : Haptics.NotificationFeedbackType.Error,
     );
     if (outcome.ok) {
-      // Replacing with Home would nest it inside any sheet below; return to the opener.
-      if (!navigation.canGoBack()) {
-        navigation.dispatch(StackActions.replace("Home"));
-      } else {
-        // Added from the Settings list, the new environment shows on Environments.
-        leaveSettingsPage(navigation, workspaceHasColumns(), "SettingsEnvironments");
-      }
+      leaveAfterAdding();
     }
   };
+
+  // Replacing with Home would nest it inside any sheet below; return to the opener.
+  const leaveAfterAdding = () => {
+    if (!navigation.canGoBack()) {
+      navigation.dispatch(StackActions.replace("Home"));
+    } else {
+      // Added from the Settings list, the new environment shows on Environments.
+      leaveSettingsPage(navigation, workspaceHasColumns(), "SettingsEnvironments");
+    }
+  };
+
+  const handleNearbyPress = async (candidate: NearbyEnvironmentCandidate) => {
+    if (candidate.status === "paired") {
+      leaveAfterAdding();
+      return;
+    }
+    if (candidate.status === "pairing" || candidate.status === "conflict") return;
+    setOwnAttempt(true);
+    setSubmitError(null);
+    setPairingNearbyKey(discoveredServiceKey(candidate.service));
+    const outcome = await pairNearbyEnvironment(candidate.service);
+    if (!mountedRef.current) return;
+    setPairingNearbyKey(null);
+    if (!outcome.ok) {
+      setSubmitError(outcome.error);
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+      return;
+    }
+    void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    if (navigation.isFocused()) leaveAfterAdding();
+  };
+
+  const nearbySection =
+    nearbyCandidates.length === 0 ? null : (
+      <View collapsable={false} className="gap-2">
+        <Text className="px-4 text-sm font-t3-medium text-foreground-muted">
+          <T>Nearby devices</T>
+        </Text>
+        <View
+          collapsable={false}
+          className="overflow-hidden rounded-[26px] border-continuous border border-transparent bg-grouped-card"
+        >
+          {nearbyCandidates.map((candidate, index) => {
+            const key = discoveredServiceKey(candidate.service);
+            const pairing = candidate.status === "pairing" || pairingNearbyKey === key;
+            const problem =
+              candidate.status === "conflict"
+                ? gt`This address belongs to a different saved machine.`
+                : candidate.status === "error"
+                  ? (errorDisplayMessage(candidate.error, m) ??
+                    gt`Could not pair with this device.`)
+                  : undefined;
+            return (
+              <View key={key}>
+                {index > 0 ? <View className="ml-4 border-t border-border-subtle" /> : null}
+                <ListRow
+                  icon={candidate.service.transport === "usb" ? "cable.connector" : "wifi"}
+                  label={candidate.service.name || candidate.service.host}
+                  description={
+                    pairing
+                      ? gt`Pairing…`
+                      : candidate.status === "paired"
+                        ? gt`Paired`
+                        : candidate.status === "conflict"
+                          ? gt`Different machine`
+                          : gt`Tap to pair`
+                  }
+                  problem={problem}
+                  disabled={pairing || candidate.status === "conflict" || pairingNearbyKey !== null}
+                  onPress={() => {
+                    void handleNearbyPress(candidate);
+                  }}
+                />
+              </View>
+            );
+          })}
+        </View>
+        <Text className="px-4 text-sm leading-normal text-foreground-muted">
+          <T>USB devices pair automatically as soon as they are plugged in.</T>
+        </Text>
+      </View>
+    );
 
   const signIn = showSignIn ? (
     <View className="gap-2">
@@ -281,6 +367,8 @@ function PairingForm({
             onScan={handleQrScan}
             onScanPress={() => void handleScanPress()}
           />
+
+          {nearbySection}
 
           <View collapsable={false} className="gap-2">
             <Text className="px-4 text-sm font-t3-medium text-foreground-muted">

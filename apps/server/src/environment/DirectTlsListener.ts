@@ -14,7 +14,7 @@ import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
-import { loopbackBindAddress } from "../auth/utils.ts";
+import { loopbackBindAddress, markDirectTlsSocket } from "../auth/utils.ts";
 import * as ServerConfig from "../config.ts";
 import * as ManagedLimits from "../policy/managedLimits.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
@@ -102,6 +102,7 @@ export const make = Effect.fn("DirectTlsListener.make")(function* (input: {
       ALPNProtocols: ["http/1.1"],
     },
     (socket) => {
+      markDirectTlsSocket(socket);
       sockets.add(socket);
       socket.once("close", () => sockets.delete(socket));
       socket.on("error", () => {

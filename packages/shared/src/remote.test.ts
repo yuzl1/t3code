@@ -53,6 +53,19 @@ describe("remote", () => {
     });
   });
 
+  it("accepts a host-minted pairing credential without a typed code", () => {
+    expect(
+      resolveRemotePairingTarget({
+        host: "https://remote.example.com",
+        pairingCredential: "minted-token",
+      }),
+    ).toEqual({
+      credential: "minted-token",
+      httpBaseUrl: "https://remote.example.com/",
+      wsBaseUrl: "wss://remote.example.com/",
+    });
+  });
+
   it("preserves host ports when normalizing a bare host input", () => {
     expect(
       resolveRemotePairingTarget({

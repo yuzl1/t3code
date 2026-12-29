@@ -291,6 +291,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   wsAckWindow: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
   /** Advertises `_t3code._tcp` and accepts pinned TLS 1.3 on the default direct port 7455. */
   localDiscovery: Schema.optionalKey(Schema.Boolean),
+  /** Accepts the local pairing endpoint over direct TLS; older servers require a manual code. */
+  localAutoPairing: Schema.optionalKey(Schema.Boolean),
   /** Honors `remoteAccessEnabled` and `remoteAccessAddresses`; never performs NAT traversal. */
   remoteAccessSettings: Schema.optionalKey(Schema.Boolean),
 });

@@ -28,6 +28,7 @@ import {
   AuthBrowserSessionRequest,
   AuthBrowserSessionResult,
   AuthCreatePairingCredentialInput,
+  AuthLocalPairingRequest,
   AuthMcpApprovalDecisionRequest,
   AuthMcpApprovalDetails,
   AuthMcpApprovalError,
@@ -371,6 +372,12 @@ const EnvironmentPairingCredentialErrors = [
   EnvironmentHttpForbiddenError,
   ...EnvironmentScopedOperationErrors,
 ] as const;
+const EnvironmentLocalPairingErrors = [
+  EnvironmentRequestInvalidError,
+  EnvironmentAuthInvalidError,
+  EnvironmentHttpForbiddenError,
+  EnvironmentInternalError,
+] as const;
 const EnvironmentSessionRevokeErrors = [
   EnvironmentScopeRequiredError,
   EnvironmentOperationForbiddenError,
@@ -600,6 +607,14 @@ class EnvironmentAuthHttpApi extends HttpApiGroup.make("auth")
       success: AuthPairingCredentialResult,
       error: EnvironmentPairingCredentialErrors,
     }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("localPairing", "/api/auth/local-pairing", {
+      headers: OptionalDpopProofHeaders,
+      payload: AuthLocalPairingRequest,
+      success: AuthPairingCredentialResult,
+      error: EnvironmentLocalPairingErrors,
+    }),
   )
   .add(
     HttpApiEndpoint.post("revokePairingLink", "/api/auth/pairing-links/revoke", {

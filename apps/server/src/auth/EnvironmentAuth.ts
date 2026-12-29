@@ -595,6 +595,17 @@ export class EnvironmentAuth extends Context.Service<
       { readonly credential: string; readonly expiresAt: DateTime.Utc },
       ServerAuthInternalError | ManagedLimits.ManagedPolicyRefusedError
     >;
+    /**
+     * A one-time, key-bound credential for a device that proved it is on this host's direct TLS
+     * listener. The caller checks the route and DPoP proof before issuing; policy still applies.
+     */
+    readonly issueLocalPairingCredential: (input: {
+      readonly proofKeyThumbprint: string;
+      readonly label?: string;
+    }) => Effect.Effect<
+      AuthPairingCredentialResult,
+      ServerAuthInternalError | ManagedLimits.ManagedPolicyRefusedError
+    >;
     readonly approveConnectDevice: (
       pairingLinkId: string,
     ) => Effect.Effect<boolean, ServerAuthInternalError>;
@@ -1442,6 +1453,20 @@ export const make = Effect.gen(function* () {
     return { credential: issued.credential, expiresAt: issued.expiresAt };
   });
 
+  const issueLocalPairingCredential: EnvironmentAuth["Service"]["issueLocalPairingCredential"] =
+    Effect.fn("EnvironmentAuth.issueLocalPairingCredential")(function* ({
+      proofKeyThumbprint,
+      label,
+    }) {
+      const issued = yield* createPairingLinkLocked({
+        scopes: AuthStandardClientScopes,
+        ttl: Duration.minutes(2),
+        label: label ?? "Nearby device",
+        proofKeyThumbprint,
+      });
+      return toPairingCredential(issued);
+    }, connectTrustLock.withPermits(1));
+
   const approveConnectDevice: EnvironmentAuth["Service"]["approveConnectDevice"] = (
     pairingLinkId,
   ) =>
@@ -1900,6 +1925,7 @@ export const make = Effect.gen(function* () {
     renewAccessToken,
     createPairingLink,
     issueConnectCredential,
+    issueLocalPairingCredential,
     approveConnectDevice,
     connectRequestsShowingCode,
     listConnectDevices,

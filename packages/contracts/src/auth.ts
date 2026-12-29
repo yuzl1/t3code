@@ -540,6 +540,11 @@ export const AuthCreatePairingCredentialInput = Schema.Union([
 ]);
 export type AuthCreatePairingCredentialInput = typeof AuthCreatePairingCredentialInput.Type;
 
+export const AuthLocalPairingRequest = Schema.Struct({
+  label: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export type AuthLocalPairingRequest = typeof AuthLocalPairingRequest.Type;
+
 export const AuthSessionState = Schema.Struct({
   authenticated: Schema.Boolean,
   auth: ServerAuthDescriptor,

@@ -1,5 +1,10 @@
 import { useAtomValue } from "@effect/atom-react";
-import { hasRelayRoute } from "@t3tools/client-runtime/connection";
+import {
+  discoveredServiceKey,
+  hasRelayRoute,
+  type NearbyEnvironmentCandidate,
+} from "@t3tools/client-runtime/connection";
+import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import * as Cause from "effect/Cause";
 import { msg } from "gt-i18n";
@@ -12,7 +17,11 @@ import { m as mNow, useMessages } from "../../i18n/messages.ts";
 import { t3Platform } from "../../platform/native.ts";
 import type { SettingsRoutes } from "../../routes.ts";
 import { cloudAccountAtom, cloudAccountLoadedAtom } from "../../state/cloud.ts";
-import { connectPairingUrl, environmentPresentations } from "../../state/environments.ts";
+import {
+  connectPairingUrl,
+  environmentPresentations,
+  nearbyEnvironments,
+} from "../../state/environments.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
 import { Button } from "../../ui/Button.tsx";
 import { GroupedRow, GroupedSection } from "../../ui/Grouped.tsx";
@@ -59,6 +68,8 @@ export function AddEnvironmentScreen() {
   const [fieldsKey, setFieldsKey] = useState(0);
   const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [pairingNearbyKey, setPairingNearbyKey] = useState<string | null>(null);
+  const nearbyCandidates = useAtomValue(nearbyEnvironments.stateValueAtom);
   const [cameraGranted, setCameraGranted] = useState(() => cameraPermission() === "granted");
   const signedIn = useAtomValue(cloudAccountAtom) !== null;
   const loaded = useAtomValue(cloudAccountLoadedAtom);
@@ -145,6 +156,72 @@ export function AddEnvironmentScreen() {
   const cameraActive = cameraGranted && !scannerPaused;
   const light = theme.appearance === "light";
   const overlay = light ? "rgba(0, 0, 0, 0.7)" : "rgba(255, 255, 255, 0.8)";
+
+  const pairNearby = (candidate: NearbyEnvironmentCandidate) => {
+    if (candidate.status === "paired") {
+      if (navigation.isFocused()) navigation.goBack();
+      return;
+    }
+    if (candidate.status === "pairing" || candidate.status === "conflict" || connecting) return;
+    setPairingNearbyKey(discoveredServiceKey(candidate.service));
+    setConnecting(true);
+    setError(null);
+    void runAtomCommand(appAtomRegistry, nearbyEnvironments.pair, candidate.service, {
+      reportFailure: false,
+    }).then((result) => {
+      if (!mountedRef.current) return;
+      setPairingNearbyKey(null);
+      setConnecting(false);
+      if (result._tag !== "Success") {
+        const cause = Cause.squash(result.cause);
+        setError(errorDisplayMessage(cause, mNow) ?? firstError(result.cause));
+        return;
+      }
+      if (navigation.isFocused()) navigation.goBack();
+    });
+  };
+
+  const nearbySection =
+    nearbyCandidates.length === 0 ? null : (
+      <GroupedSection
+        key="nearby"
+        title={m(msg("Nearby devices"))}
+        separated
+        footer={m(msg("USB devices pair automatically as soon as they are plugged in."))}
+      >
+        {nearbyCandidates.map((candidate) => {
+          const key = discoveredServiceKey(candidate.service);
+          const pairing = candidate.status === "pairing" || pairingNearbyKey === key;
+          const problem =
+            candidate.status === "conflict"
+              ? m(msg("This address belongs to a different saved machine."))
+              : candidate.status === "error"
+                ? (errorDisplayMessage(candidate.error, mNow) ??
+                  m(msg("Could not pair with this device.")))
+                : undefined;
+          return (
+            <GroupedRow
+              key={key}
+              icon={candidate.service.transport === "usb" ? "cable.connector" : "wifi"}
+              title={candidate.service.name || candidate.service.host}
+              subtitle={
+                problem ??
+                (pairing
+                  ? m(msg("Pairing…"))
+                  : candidate.status === "paired"
+                    ? m(msg("Paired"))
+                    : candidate.status === "conflict"
+                      ? m(msg("Different machine"))
+                      : m(msg("Tap to pair")))
+              }
+              disabled={pairing || candidate.status === "conflict" || pairingNearbyKey !== null}
+              onPress={() => pairNearby(candidate)}
+              chevron
+            />
+          );
+        })}
+      </GroupedSection>
+    );
 
   const scanHint = m(msg`On desktop, open Sharing & access or run ${{ command: "t3 pair" }}.`);
   const signIn = showSignIn ? (
@@ -255,6 +332,8 @@ export function AddEnvironmentScreen() {
             </View>
           </Pressable>
         )}
+
+        {nearbySection}
 
         <View key="enter" layout={{ gap: 8 }}>
           <Text

@@ -1,4 +1,5 @@
 import { ConnectionOnboarding } from "@t3tools/client-runtime/connection";
+import { createNearbyEnvironmentsAtoms } from "@t3tools/client-runtime/state/nearby-environments";
 import { createEnvironmentPresentationAtoms } from "@t3tools/client-runtime/state/presentation";
 import { createRuntimeCommand } from "@t3tools/client-runtime/state/runtime";
 import {
@@ -24,6 +25,7 @@ export const environmentPresentations = createEnvironmentPresentationAtoms({
 export const mcpFailuresByEnvironmentAtom = createMcpFailuresAtom(environmentPresentations);
 
 export const environmentShell = createEnvironmentShellAtoms(connectionAtomRuntime);
+export const nearbyEnvironments = createNearbyEnvironmentsAtoms(connectionAtomRuntime);
 export const environmentSnapshotAtom = createEnvironmentSnapshotAtom(environmentShell.stateAtom);
 
 /** Changes the address of a paired environment; its server sets its name. */

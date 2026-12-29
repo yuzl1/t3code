@@ -1,6 +1,9 @@
 import { MarkedText, markedTextEnglish, translatableMessage } from "../errors/translatable.ts";
 import { msg, type Msg } from "gt-i18n";
-import type { EnvironmentScopeRequiredError } from "@t3tools/contracts/environmentConnectHttp";
+import {
+  EnvironmentHttpForbiddenError,
+  type EnvironmentScopeRequiredError,
+} from "@t3tools/contracts/environmentConnectHttp";
 import {
   EnvironmentHttpApi,
   EnvironmentHttpCommonError,
@@ -24,6 +27,7 @@ import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
 
 const isEnvironmentHttpCommonError = Schema.is(EnvironmentHttpCommonError);
+const isEnvironmentHttpForbiddenError = Schema.is(EnvironmentHttpForbiddenError);
 
 export class RemoteEnvironmentAuthFetchError extends Schema.TaggedError<RemoteEnvironmentAuthFetchError>()(
   "RemoteEnvironmentAuthFetchError",
@@ -108,6 +112,7 @@ export type RemoteEnvironmentRequestError =
   | EnvironmentOperationForbiddenError
   | EnvironmentResourceNotFoundError
   | EnvironmentInternalError
+  | EnvironmentHttpForbiddenError
   | EnvironmentConnectApprovalPendingError
   | RemoteEnvironmentAuthFetchError
   | RemoteEnvironmentAuthInvalidJsonError
@@ -191,6 +196,9 @@ const failRemoteRequest = (
     return Effect.fail(cause);
   }
   if (isEnvironmentHttpCommonError(cause)) {
+    return Effect.fail(cause);
+  }
+  if (isEnvironmentHttpForbiddenError(cause)) {
     return Effect.fail(cause);
   }
   if (Schema.isSchemaError(cause)) {

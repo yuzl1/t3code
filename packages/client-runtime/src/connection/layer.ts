@@ -23,12 +23,14 @@ import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import * as RpcSession from "../rpc/session.ts";
 import * as DirectDiscoverySource from "./directDiscovery.ts";
 import * as EnvironmentDiscovery from "./discovery.ts";
+import * as NearbyEnvironments from "./nearby.ts";
 
 const DIRECT_DISCOVERY_POLL = Duration.seconds(4);
 
 const startDirectDiscovery = Effect.fn("connection.startDirectDiscovery")(function* () {
   const source = yield* DirectDiscoverySource.DirectDiscoverySource;
   const discovery = yield* EnvironmentDiscovery.EnvironmentDiscovery;
+  const nearby = yield* NearbyEnvironments.NearbyEnvironments;
   const scan = source.scan.pipe(
     Effect.map((services) =>
       services.flatMap((service) => {
@@ -36,7 +38,9 @@ const startDirectDiscovery = Effect.fn("connection.startDirectDiscovery")(functi
         return parsed === null ? [] : [parsed];
       }),
     ),
-    Effect.flatMap(discovery.observe),
+    Effect.flatMap((services) =>
+      nearby.observe(services).pipe(Effect.andThen(discovery.observe(services))),
+    ),
     Effect.asVoid,
     Effect.catchCause((cause) =>
       Effect.logWarning("Direct environment discovery failed.", {
@@ -244,6 +248,7 @@ export function layerWithOptions(options: ConnectionLayerOptions) {
     layerRegistry,
     layerDiscovery,
     layerOnboarding,
+    Layer.provide(NearbyEnvironments.layer, Layer.mergeAll(layerRegistry, layerOnboarding)),
     ConnectionResolver.layer,
     EnvironmentDiscovery.layer.pipe(Layer.provide(layerRegistry)),
   );

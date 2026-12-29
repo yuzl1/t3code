@@ -22,6 +22,7 @@ import {
 } from "./routes.ts";
 import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
 import * as DirectTransport from "../platform/directTransport.ts";
+import type { DirectServiceRoute } from "./model.ts";
 
 export const ENVIRONMENT_DISCOVERY_SERVICE_TYPE = "_t3code._tcp";
 export const ENVIRONMENT_DISCOVERY_PROTOCOL_VERSION = "1";
@@ -241,8 +242,9 @@ export function parseDiscoveredEnvironmentService(
   };
 }
 
-const serviceKey = (service: DiscoveredEnvironmentService): string =>
-  [
+/** Identity of a scan result, stable across scans that report the same host and interface. */
+export function discoveredServiceKey(service: DiscoveredEnvironmentService): string {
+  return [
     service.environmentId,
     service.httpBaseUrl,
     service.hostKeyFingerprint,
@@ -253,6 +255,46 @@ const serviceKey = (service: DiscoveredEnvironmentService): string =>
     service.serviceInterface ?? "",
     service.connectAddress ?? "",
   ].join("\u0000");
+}
+
+/** The Bonjour instance and interface a route dials through, for a profile or transport target. */
+export function discoveredServiceRoute(service: DiscoveredEnvironmentService): DirectServiceRoute {
+  return {
+    serviceName: service.name,
+    serviceType: service.serviceType,
+    serviceDomain: service.serviceDomain,
+    ...(service.serviceInterface === undefined
+      ? {}
+      : { serviceInterface: service.serviceInterface }),
+    ...(service.connectAddress === undefined ? {} : { connectAddress: service.connectAddress }),
+  };
+}
+
+export function discoveredServiceTarget(
+  service: DiscoveredEnvironmentService,
+): DirectTransport.DirectTransportTarget {
+  return {
+    httpBaseUrl: service.httpBaseUrl,
+    hostKeyFingerprint: service.hostKeyFingerprint,
+    tlsTrust: service.tlsTrust,
+    transport: service.transport,
+    service: discoveredServiceRoute(service),
+  };
+}
+
+/** The endpoint a scan result contributes once the host has proven its identity. */
+export function discoveredVerifiedEndpoint(
+  service: DiscoveredEnvironmentService,
+): VerifiedDiscoveredEndpoint {
+  return {
+    environmentId: service.environmentId,
+    httpBaseUrl: service.httpBaseUrl,
+    hostKeyFingerprint: service.hostKeyFingerprint,
+    kind: service.transport,
+    tlsTrust: service.tlsTrust,
+    service: discoveredServiceRoute(service),
+  };
+}
 
 /**
  * Verifies scanner output against already-paired hosts, then adds routes without
@@ -268,7 +310,7 @@ export const makeDiscoveryCoordinator = Effect.fn("connection.discovery.makeCoor
       services: ReadonlyArray<DiscoveredEnvironmentService>,
     ) {
       const unique = new Map<string, DiscoveredEnvironmentService>();
-      for (const service of services) unique.set(serviceKey(service), service);
+      for (const service of services) unique.set(discoveredServiceKey(service), service);
       if (unique.size === 0) return [];
 
       const now = yield* dependencies.nowMillis ?? Clock.currentTimeMillis;
@@ -302,24 +344,7 @@ export const makeDiscoveryCoordinator = Effect.fn("connection.discovery.makeCoor
         if (ttlMs > 0 && now < (verifiedUntilMs.get(key) ?? -Infinity)) {
           const group = pending.get(service.environmentId) ?? { services: [], endpoints: [] };
           group.services.push({ service, cached: true });
-          group.endpoints.push({
-            environmentId: service.environmentId,
-            httpBaseUrl: service.httpBaseUrl,
-            hostKeyFingerprint: service.hostKeyFingerprint,
-            kind: service.transport,
-            tlsTrust: service.tlsTrust,
-            service: {
-              serviceName: service.name,
-              serviceType: service.serviceType,
-              serviceDomain: service.serviceDomain,
-              ...(service.serviceInterface === undefined
-                ? {}
-                : { serviceInterface: service.serviceInterface }),
-              ...(service.connectAddress === undefined
-                ? {}
-                : { connectAddress: service.connectAddress }),
-            },
-          });
+          group.endpoints.push(discoveredVerifiedEndpoint(service));
           pending.set(service.environmentId, group);
           continue;
         }
@@ -335,24 +360,7 @@ export const makeDiscoveryCoordinator = Effect.fn("connection.discovery.makeCoor
         }
         const group = pending.get(service.environmentId) ?? { services: [], endpoints: [] };
         group.services.push({ service, cached: false });
-        group.endpoints.push({
-          environmentId: service.environmentId,
-          httpBaseUrl: service.httpBaseUrl,
-          hostKeyFingerprint: service.hostKeyFingerprint,
-          kind: service.transport,
-          tlsTrust: service.tlsTrust,
-          service: {
-            serviceName: service.name,
-            serviceType: service.serviceType,
-            serviceDomain: service.serviceDomain,
-            ...(service.serviceInterface === undefined
-              ? {}
-              : { serviceInterface: service.serviceInterface }),
-            ...(service.connectAddress === undefined
-              ? {}
-              : { connectAddress: service.connectAddress }),
-          },
-        });
+        group.endpoints.push(discoveredVerifiedEndpoint(service));
         pending.set(service.environmentId, group);
       }
 
@@ -368,7 +376,7 @@ export const makeDiscoveryCoordinator = Effect.fn("connection.discovery.makeCoor
             outcomes.push({ status: "rejected", reason: "persistence-failed", service });
             continue;
           }
-          if (!cached && ttlMs > 0) verifiedUntilMs.set(serviceKey(service), now + ttlMs);
+          if (!cached && ttlMs > 0) verifiedUntilMs.set(discoveredServiceKey(service), now + ttlMs);
           outcomes.push({
             status: "verified",
             environmentId,
@@ -448,26 +456,7 @@ export const layer = Layer.effect(
         verifyDiscoveredService(service, expectedHostKeyFingerprint).pipe(
           Effect.provideServiceEffect(
             HttpClient.HttpClient,
-            directTransport.httpClientFor(
-              {
-                httpBaseUrl: service.httpBaseUrl,
-                hostKeyFingerprint: service.hostKeyFingerprint,
-                tlsTrust: service.tlsTrust,
-                transport: service.transport,
-                service: {
-                  serviceName: service.name,
-                  serviceType: service.serviceType,
-                  serviceDomain: service.serviceDomain,
-                  ...(service.serviceInterface === undefined
-                    ? {}
-                    : { serviceInterface: service.serviceInterface }),
-                  ...(service.connectAddress === undefined
-                    ? {}
-                    : { connectAddress: service.connectAddress }),
-                },
-              },
-              httpClient,
-            ),
+            directTransport.httpClientFor(discoveredServiceTarget(service), httpClient),
           ),
           Effect.match({
             onSuccess: (verification) => verification,
@@ -484,26 +473,5 @@ export const resolveDiscoveredEndpoints = (
   outcomes: ReadonlyArray<DiscoveryOutcome>,
 ): ReadonlyArray<VerifiedDiscoveredEndpoint> =>
   outcomes.flatMap((outcome): ReadonlyArray<VerifiedDiscoveredEndpoint> =>
-    outcome.status === "verified"
-      ? [
-          {
-            environmentId: outcome.environmentId,
-            httpBaseUrl: outcome.service.httpBaseUrl,
-            hostKeyFingerprint: outcome.service.hostKeyFingerprint,
-            kind: outcome.service.transport,
-            tlsTrust: outcome.service.tlsTrust,
-            service: {
-              serviceName: outcome.service.name,
-              serviceType: outcome.service.serviceType,
-              serviceDomain: outcome.service.serviceDomain,
-              ...(outcome.service.serviceInterface === undefined
-                ? {}
-                : { serviceInterface: outcome.service.serviceInterface }),
-              ...(outcome.service.connectAddress === undefined
-                ? {}
-                : { connectAddress: outcome.service.connectAddress }),
-            },
-          },
-        ]
-      : [],
+    outcome.status === "verified" ? [discoveredVerifiedEndpoint(outcome.service)] : [],
   );

@@ -46,7 +46,12 @@ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as EnvironmentAuth from "./EnvironmentAuth.ts";
 import * as SessionStore from "./SessionStore.ts";
 import { traceAuthenticatedRelayRequest, traceRelayRequest } from "../cloud/traceRelayRequest.ts";
-import { deriveAuthClientMetadata, isLoopbackPeerRequest } from "./utils.ts";
+import {
+  deriveAuthClientMetadata,
+  isDirectRouteRequest,
+  isDirectTlsRequest,
+  isLoopbackPeerRequest,
+} from "./utils.ts";
 import { checkRequestDpopProof } from "./dpop.ts";
 import { requestUrl } from "../requestUrl.ts";
 
@@ -566,6 +571,58 @@ export const layer = HttpApiBuilder.group(
               EnvironmentAuth.serverAuthCredentialFailureReason(error),
             ),
           ),
+          Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (error) =>
+            failEnvironmentInternal("pairing_credential_issuance_failed", error),
+          ),
+          Effect.catchTags({
+            ManagedPolicyRefusedError: (error) =>
+              Effect.fail(new EnvironmentHttpForbiddenError({ message: error.message })),
+          }),
+        ),
+      )
+      .handle(
+        "localPairing",
+        Effect.fn("environment.auth.localPairing")(
+          function* (args) {
+            yield* annotateEnvironmentRequest(args.endpoint.identifier);
+            const request = yield* HttpServerRequest.HttpServerRequest;
+            if (!isDirectTlsRequest(request) || !isDirectRouteRequest(request)) {
+              return yield* new EnvironmentHttpForbiddenError({
+                message: "Local pairing is only available over the direct connection.",
+              });
+            }
+            const proof = yield* checkRequestDpopProof({ request }).pipe(
+              Effect.catchIf(EnvironmentAuth.isServerAuthCredentialError, (error) =>
+                appendDpopChallengeHeader.pipe(
+                  Effect.andThen(
+                    failEnvironmentAuthInvalid(
+                      "invalid_credential",
+                      EnvironmentAuth.serverAuthDpopFailureReason(error),
+                    ),
+                  ),
+                ),
+              ),
+              Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (error) =>
+                failEnvironmentInternal("pairing_credential_issuance_failed", error),
+              ),
+            );
+            yield* proof.consume.pipe(
+              Effect.catchIf(EnvironmentAuth.isServerAuthCredentialError, (error) =>
+                failEnvironmentAuthInvalid(
+                  "invalid_credential",
+                  EnvironmentAuth.serverAuthDpopFailureReason(error),
+                ),
+              ),
+              Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (error) =>
+                failEnvironmentInternal("pairing_credential_issuance_failed", error),
+              ),
+            );
+            yield* appendCredentialResponseHeaders;
+            return yield* serverAuth.issueLocalPairingCredential({
+              proofKeyThumbprint: proof.thumbprint,
+              ...(args.payload.label === undefined ? {} : { label: args.payload.label }),
+            });
+          },
           Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (error) =>
             failEnvironmentInternal("pairing_credential_issuance_failed", error),
           ),

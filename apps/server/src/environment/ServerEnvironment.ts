@@ -347,6 +347,7 @@ export const make = Effect.gen(function* () {
       telemetryTiers: true,
       wsAckWindow: MAX_SOCKET_ACK_WINDOW,
       localDiscovery: false,
+      localAutoPairing: false,
       remoteAccessSettings: true,
     },
   };
@@ -426,6 +427,7 @@ export const make = Effect.gen(function* () {
           ...baseDescriptor.capabilities,
           agentActivityPublishing,
           localDiscovery,
+          localAutoPairing: localDiscovery,
         },
       };
     }),
