@@ -29,7 +29,9 @@ function nextForkReleaseVersion({ baseVersion, releases = [] }) {
     if (version && compareVersions(version, highest) > 0) highest = version;
   }
 
-  return `${highest[0]}.${highest[1]}.${highest[2] + 1}`;
+  // Build metadata, not a prerelease: the app still reads as stable, while the version
+  // string tells these personal builds apart from upstream at a glance.
+  return `${highest[0]}.${highest[1]}.${highest[2] + 1}+yuzl`;
 }
 
 module.exports = { nextForkReleaseVersion };

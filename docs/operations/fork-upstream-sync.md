@@ -46,7 +46,7 @@ only after every asset is uploaded. A retry reuses the same draft for that versi
 
 ### Version selection
 
-`.github/scripts/fork-release-version.cjs` chooses the next stable `X.Y.Z` version:
+`.github/scripts/fork-release-version.cjs` chooses the next stable `X.Y.Z+yuzl` version:
 
 - Start from `apps/desktop/package.json` at the commit being released.
 - Also consider every published, non-draft, non-prerelease release in `yuzl1/t3code`.
@@ -54,7 +54,10 @@ only after every asset is uploaded. A retry reuses the same draft for that versi
 - Skip a version whose git tag already exists in the fork, including tags merged from upstream.
 
 Draft and prerelease versions never consume a version number, so a failed build does not leave a
-gap. The version is a plain stable semver, which the desktop updater (`latest-mac.yml`) can follow.
+gap. `+yuzl` is semver build metadata, not a prerelease: the version stays on the updater's stable
+channel, `latest-mac.yml` keeps its name, and the marker only tells personal fork builds apart. The
+iOS workflow pins the IPA's own version with `T3CODE_MOBILE_VERSION` (`2.6.4+yuzl`) for the same
+reason.
 The fork publishes desktop artifacts only; the CLI installer and `t3 update` keep using the
 upstream `pingdotgg/t3code` release archives.
 

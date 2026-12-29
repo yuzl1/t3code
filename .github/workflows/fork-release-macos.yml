@@ -410,9 +410,10 @@ jobs:
             echo "::error::Missing merged latest-mac.yml."
             exit 1
           fi
-          grep -Eq "^version: ${VERSION}$" "$manifest"
-          grep -Eq "T3-Code-${VERSION}-arm64\.zip" "$manifest"
-          grep -Eq "T3-Code-${VERSION}-x64\.zip" "$manifest"
+          # Fixed strings: the fork version carries '+' build metadata, which is a regex quantifier.
+          grep -Fxq "version: ${VERSION}" "$manifest"
+          grep -Fq "T3-Code-${VERSION}-arm64.zip" "$manifest"
+          grep -Fq "T3-Code-${VERSION}-x64.zip" "$manifest"
           shopt -s nullglob
           dmgs=(release-assets/*.dmg)
           zips=(release-assets/*.zip)
