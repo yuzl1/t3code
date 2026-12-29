@@ -432,6 +432,23 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         enableNodeCliInspectArguments: false,
         resetAdHocDarwinSignature: false,
       });
+      const personal = yield* createBuildConfig(
+        "mac",
+        "dmg",
+        "0.0.33",
+        false,
+        false,
+        undefined,
+        undefined,
+        false,
+        undefined,
+        [],
+        true,
+      ).pipe(Effect.map((config) => config.electronFuses));
+      assert.deepEqual(personal, {
+        enableNodeCliInspectArguments: false,
+        resetAdHocDarwinSignature: false,
+      });
     }),
   );
 

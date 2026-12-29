@@ -78,8 +78,11 @@ supports signing and notarization once these repository secrets and variables ar
 | `CLERK_PASSKEY_RP_DOMAINS`   | variable (optional) | Passkey RP domains for signed builds                  |
 
 When all five signing secrets are present, the packaging job writes the API key, decodes the
-provisioning profile, passes `--signed` to the build script and notarizes through Apple. When none
-are present it still builds an unsigned app for local use.
+provisioning profile, passes `--signed` to the build script and notarizes through Apple. When only
+`CSC_LINK` and `CSC_KEY_PASSWORD` are present it signs with that personal certificate
+(`--personal-sign`) and skips notarization: Squirrel.Mac installs an update whose signature
+satisfies the running app's designated requirement, which a stable self-signed certificate does.
+When none are present it still builds an unsigned app for local use.
 
 Without signing credentials:
 
@@ -100,8 +103,17 @@ requirement stay stable across rebuilds, without using an Apple Developer ID:
 ./scripts/create-local-signing-identity.sh
 ```
 
-This imports `T3 Code Local` into the login keychain. After building a DMG, re-sign the app and
-rebuild the DMG, ZIP, `latest-mac.yml`, and `SHA256SUMS` with:
+This imports `T3 Code Local` into the login keychain. To let the release workflow sign with the
+same identity, export it as a PKCS#12 and store it as `CSC_LINK` (base64) and `CSC_KEY_PASSWORD`:
+
+```sh
+security export -k ~/Library/Keychains/login.keychain-db -t identities -f pkcs12 \
+  -P '<password>' -o /tmp/t3-code-local.p12
+base64 -i /tmp/t3-code-local.p12 | pbcopy   # paste into the CSC_LINK secret
+```
+
+After building a DMG locally, re-sign the app and rebuild the DMG, ZIP, `latest-mac.yml`, and
+`SHA256SUMS` with:
 
 ```sh
 ./scripts/sign-local-macos-artifact.sh /tmp/t3code-release/T3-Code-0.1.19-arm64.dmg \
