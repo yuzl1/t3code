@@ -99,3 +99,13 @@ jobs:
     secrets: inherit
     with:
       ref: ${{ needs.sync.outputs.merged_sha }}
+
+  ios:
+    name: Build fork iOS IPA
+    needs: sync
+    if: github.repository != 'pingdotgg/t3code' && needs.sync.outputs.merged == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/fork-release-ios.yml
+    with:
+      ref: ${{ needs.sync.outputs.merged_sha }}

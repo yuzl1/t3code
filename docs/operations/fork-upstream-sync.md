@@ -15,6 +15,15 @@ merged commit SHA. That workflow builds and publishes the matching fork desktop 
 from the sync job is a normal push, so GitHub Actions on fork `main` still runs the repository's
 other checks as usual.
 
+It also calls `.github/workflows/fork-release-ios.yml` to build an unsigned device IPA using the
+Personal Team layout (`com.yuzl1.t3code`) and upload it as the `fork-ios-ipa` workflow artifact.
+The IPA has no extensions or restricted entitlements and can be re-signed for a device separately.
+To build one by hand:
+
+```sh
+gh workflow run fork-release-ios.yml --repo yuzl1/t3code -f ref=main
+```
+
 ## Fork release workflow
 
 `.github/workflows/fork-release-macos.yml` can be called by `sync-upstream.yml` or dispatched by
@@ -78,6 +87,28 @@ Without signing credentials:
 
 Partially configured signing credentials fail the packaging job rather than silently producing an
 unsigned build.
+
+### Local self-signing on macOS
+
+Local builds can use a fixed self-signed keychain identity so macOS TCC grants and the designated
+requirement stay stable across rebuilds, without using an Apple Developer ID:
+
+```sh
+./scripts/create-local-signing-identity.sh
+```
+
+This imports `T3 Code Local` into the login keychain. After building a DMG, re-sign the app and
+rebuild the DMG, ZIP, `latest-mac.yml`, and `SHA256SUMS` with:
+
+```sh
+./scripts/sign-local-macos-artifact.sh /tmp/t3code-release/T3-Code-0.1.19-arm64.dmg \
+  /tmp/t3code-release-local-signed
+```
+
+The signed app's designated requirement uses `certificate leaf = H"..."` instead of the ad-hoc
+cdhash, so later versions signed by the same local identity keep their permissions. The certificate
+is not trusted by Gatekeeper and is not suitable for public distribution; Developer ID signing and
+notarization are still required for that and for reliable in-place auto-updates.
 
 ## First-time activation
 
