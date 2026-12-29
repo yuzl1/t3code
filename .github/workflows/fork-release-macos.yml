@@ -517,8 +517,14 @@ jobs:
             echo "::error::Missing merged latest-mac.yml."
             exit 1
           fi
-          # Fixed strings: the fork version carries '+' build metadata, which is a regex quantifier.
-          grep -Fxq "version: ${VERSION}" "$manifest"
+          # The merge rewrites the manifest through a YAML dump, which quotes a value carrying
+          # '+' build metadata, so compare the unquoted value instead of grepping the line.
+          manifest_version="$(sed -n 's/^version: *//p' "$manifest" | head -n1 | tr -d "\"'")"
+          if [[ "$manifest_version" != "$VERSION" ]]; then
+            echo "::error::Merged manifest reports version '${manifest_version}', expected '${VERSION}'."
+            cat "$manifest"
+            exit 1
+          fi
           # Artifact names swap '+' for '-' so electron-builder never falls back to its arch-less
           # GitHub-safe name, which would point both architectures at the same file.
           asset_version="${VERSION//+/-}"
