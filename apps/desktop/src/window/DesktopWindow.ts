@@ -1073,7 +1073,9 @@ export const make = Effect.gen(function* () {
     };
     // A committed load replaces the page. A link that `will-navigate` cancels does not.
     window.webContents.on("did-navigate", closeThreadPopouts);
-    const clearDirectConnections = () => directTransportBridge.clearOwner(window.webContents.id);
+    // Read once: `webContents` throws once destroyed, and the "closed" handler runs after that.
+    const directOwnerId = window.webContents.id;
+    const clearDirectConnections = () => directTransportBridge.clearOwner(directOwnerId);
     window.webContents.on("did-start-navigation", (_event, _url, isInPlace, isMainFrame) => {
       if (isMainFrame && !isInPlace) clearDirectConnections();
     });
