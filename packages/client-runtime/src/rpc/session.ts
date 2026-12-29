@@ -66,6 +66,7 @@ import {
 import { environmentMismatchError } from "../connection/errors.ts";
 import { recordServerClock } from "../clock.ts";
 import * as Persistence from "../platform/persistence.ts";
+import * as DirectTransport from "../platform/directTransport.ts";
 
 const SOCKET_OPEN_TIMEOUT = "15 seconds";
 const DEFAULT_PING_INTERVAL = Duration.seconds(5);
@@ -455,6 +456,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
   options: RpcSessionOptions = {},
 ) {
   const webSocketConstructor = yield* Socket.WebSocketConstructor;
+  const directTransport = yield* DirectTransport.DirectTransport;
   const cacheStore = yield* Effect.serviceOption(Persistence.EnvironmentCacheStore);
   const keybindingsOverridesOnly =
     options.omitKeybindings !== true && options.keybindingsOverridesOnly === true;
@@ -519,6 +521,18 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
   };
 
   const connect = Effect.fnUntraced(function* (connection: PreparedConnection) {
+    const transportWebSocketConstructor = yield* directTransport.webSocketConstructorFor(
+      {
+        httpBaseUrl: connection.httpBaseUrl,
+        ...(connection.hostKeyFingerprint === undefined
+          ? {}
+          : { hostKeyFingerprint: connection.hostKeyFingerprint }),
+        ...(connection.tlsTrust === undefined ? {} : { tlsTrust: connection.tlsTrust }),
+        ...(connection.transport === undefined ? {} : { transport: connection.transport }),
+        ...(connection.service === undefined ? {} : { service: connection.service }),
+      },
+      webSocketConstructor,
+    );
     const serverConfigInput = serverConfigInputFor(connection.target);
     const sessionWireSubscriptionInput = normalizedSubscriptionInput(serverConfigInput);
     const cachedConfigFiber = Option.isSome(cacheStore)
@@ -577,8 +591,8 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
     // from this session's one socket.
     let inboundFrames = 0;
     const awaitingReply = yield* Latch.make();
-    const countingWebSocketConstructor: typeof webSocketConstructor = (url, options) => {
-      const socket = webSocketConstructor(url, options);
+    const countingWebSocketConstructor: typeof transportWebSocketConstructor = (url, options) => {
+      const socket = transportWebSocketConstructor(url, options);
       socket.addEventListener("message", () => {
         inboundFrames += 1;
         awaitingReply.closeUnsafe();

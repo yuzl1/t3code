@@ -13,6 +13,7 @@ import type {
 import { AuthAccessTokenResult, AuthSessionState } from "./auth.ts";
 import { AdvertisedEndpoint } from "./remoteAccess.ts";
 import { ExecutionEnvironmentDescriptor } from "./environment.ts";
+import { HostIdentityFingerprint } from "./hostProof.ts";
 import { type ClientSettings, type QuitConfirmationMode, SnapShotShortcut } from "./settings.ts";
 import type { EditorId } from "./editor.ts";
 import { KeybindingShortcut, type PreviewForwardedShortcut } from "./keybindings.ts";
@@ -395,6 +396,151 @@ export const DesktopDiscoveredSshHostSchema = Schema.Struct({
   port: Schema.NullOr(Schema.Number),
   source: DesktopSshHostSourceSchema,
 });
+
+export type DesktopDirectDiscoveryTransport = "lan" | "usb" | "awdl";
+export const DesktopDirectDiscoveryTransportSchema = Schema.Literals(["lan", "usb", "awdl"]);
+
+export const DesktopDiscoveredDirectEnvironmentSchema = Schema.Struct({
+  name: Schema.String,
+  serviceType: Schema.String,
+  serviceDomain: Schema.optionalKey(Schema.String),
+  serviceInterface: Schema.optionalKey(Schema.String),
+  connectAddress: Schema.optionalKey(Schema.String),
+  host: Schema.String,
+  port: Schema.Number,
+  txt: Schema.Record(Schema.String, Schema.String),
+  transport: DesktopDirectDiscoveryTransportSchema,
+});
+export type DesktopDiscoveredDirectEnvironment =
+  typeof DesktopDiscoveredDirectEnvironmentSchema.Type;
+
+export const DesktopDirectRouteTransportSchema = Schema.Literals([
+  "lan",
+  "usb",
+  "awdl",
+  "tailnet",
+  "remote",
+]);
+export type DesktopDirectRouteTransport = typeof DesktopDirectRouteTransportSchema.Type;
+
+export const DesktopDirectTlsTrustSchema = Schema.Literals(["pinned-host", "system-ca"]);
+export type DesktopDirectTlsTrust = typeof DesktopDirectTlsTrustSchema.Type;
+
+export const DesktopDirectServiceRouteSchema = Schema.Struct({
+  serviceName: Schema.optionalKey(Schema.String),
+  serviceType: Schema.optionalKey(Schema.String),
+  serviceDomain: Schema.optionalKey(Schema.String),
+  serviceInterface: Schema.optionalKey(Schema.String),
+  connectAddress: Schema.optionalKey(Schema.String),
+});
+export type DesktopDirectServiceRoute = typeof DesktopDirectServiceRouteSchema.Type;
+
+export const DesktopDirectTargetSchema = Schema.Struct({
+  httpBaseUrl: Schema.String,
+  hostKeyFingerprint: Schema.optionalKey(HostIdentityFingerprint),
+  tlsTrust: Schema.optionalKey(DesktopDirectTlsTrustSchema),
+  transport: Schema.optionalKey(DesktopDirectRouteTransportSchema),
+  service: Schema.optionalKey(DesktopDirectServiceRouteSchema),
+});
+export type DesktopDirectTarget = typeof DesktopDirectTargetSchema.Type;
+
+export const DesktopDirectHttpRequestSchema = Schema.Struct({
+  url: Schema.String,
+  method: Schema.String,
+  headers: Schema.Record(Schema.String, Schema.String),
+  body: Schema.Uint8Array,
+  target: DesktopDirectTargetSchema,
+});
+export type DesktopDirectHttpRequest = typeof DesktopDirectHttpRequestSchema.Type;
+
+export const DesktopDirectHttpResponseSchema = Schema.Struct({
+  status: Schema.Number,
+  statusText: Schema.String,
+  headers: Schema.Record(Schema.String, Schema.String),
+  body: Schema.Uint8Array,
+  url: Schema.String,
+});
+export type DesktopDirectHttpResponse = typeof DesktopDirectHttpResponseSchema.Type;
+
+export const DesktopDirectWebSocketOpenInputSchema = Schema.Struct({
+  url: Schema.String,
+  headers: Schema.Record(Schema.String, Schema.String),
+  target: DesktopDirectTargetSchema,
+});
+export type DesktopDirectWebSocketOpenInput = typeof DesktopDirectWebSocketOpenInputSchema.Type;
+
+export const DesktopDirectWebSocketOpenIpcInputSchema = Schema.Struct({
+  clientId: Schema.String,
+  ...DesktopDirectWebSocketOpenInputSchema.fields,
+});
+export type DesktopDirectWebSocketOpenIpcInput =
+  typeof DesktopDirectWebSocketOpenIpcInputSchema.Type;
+
+export const DesktopDirectWebSocketDataSchema = Schema.Union([Schema.String, Schema.Uint8Array]);
+export type DesktopDirectWebSocketData = typeof DesktopDirectWebSocketDataSchema.Type;
+
+export const DesktopDirectWebSocketSendIpcInputSchema = Schema.Struct({
+  clientId: Schema.String,
+  connectionId: Schema.String,
+  data: DesktopDirectWebSocketDataSchema,
+});
+export type DesktopDirectWebSocketSendIpcInput =
+  typeof DesktopDirectWebSocketSendIpcInputSchema.Type;
+
+export const DesktopDirectWebSocketCloseIpcInputSchema = Schema.Struct({
+  clientId: Schema.String,
+  connectionId: Schema.String,
+});
+export type DesktopDirectWebSocketCloseIpcInput =
+  typeof DesktopDirectWebSocketCloseIpcInputSchema.Type;
+
+export const DesktopDirectWebSocketIpcEventSchema = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("open"),
+    clientId: Schema.String,
+    connectionId: Schema.String,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("message"),
+    clientId: Schema.String,
+    connectionId: Schema.String,
+    data: DesktopDirectWebSocketDataSchema,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("error"),
+    clientId: Schema.String,
+    connectionId: Schema.String,
+    message: Schema.String,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("close"),
+    clientId: Schema.String,
+    connectionId: Schema.String,
+  }),
+]);
+export type DesktopDirectWebSocketIpcEvent = typeof DesktopDirectWebSocketIpcEventSchema.Type;
+
+export const DesktopDirectWebSocketEventSchema = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("open"),
+    connectionId: Schema.String,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("message"),
+    connectionId: Schema.String,
+    data: DesktopDirectWebSocketDataSchema,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("error"),
+    connectionId: Schema.String,
+    message: Schema.String,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("close"),
+    connectionId: Schema.String,
+  }),
+]);
+export type DesktopDirectWebSocketEvent = typeof DesktopDirectWebSocketEventSchema.Type;
 
 export interface DesktopSshEnvironmentBootstrap {
   target: DesktopSshEnvironmentTarget;
@@ -1171,6 +1317,12 @@ export interface DesktopBridge {
   setClientSettings: (settings: ClientSettings) => Promise<void>;
   getConnectionCatalog: () => Promise<string | null>;
   setConnectionCatalog: (catalog: string, sshTunnelClaim?: string) => Promise<boolean>;
+  scanDirectEnvironments?: () => Promise<readonly DesktopDiscoveredDirectEnvironment[]>;
+  sendDirectHttp?: (request: DesktopDirectHttpRequest) => Promise<DesktopDirectHttpResponse>;
+  openDirectWebSocket?: (input: DesktopDirectWebSocketOpenInput) => Promise<string>;
+  sendDirectWebSocket?: (connectionId: string, data: DesktopDirectWebSocketData) => Promise<void>;
+  closeDirectWebSocket?: (connectionId: string) => Promise<void>;
+  onDirectWebSocketEvent?: (listener: (event: DesktopDirectWebSocketEvent) => void) => () => void;
   discoverSshHosts: () => Promise<readonly DesktopDiscoveredSshHost[]>;
   resolveSshHost: (alias: string) => Promise<DesktopSshEnvironmentTarget>;
   requestSnapShotPermissions: (includeAccessibility: boolean) => Promise<void>;

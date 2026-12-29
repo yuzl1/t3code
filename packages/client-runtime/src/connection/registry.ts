@@ -2,6 +2,7 @@ import { routineSpan } from "@t3tools/shared/routineSpan";
 import { msg } from "gt-i18n";
 import { translatableDetail } from "../errors/translatable.ts";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { DirectTlsTrust } from "@t3tools/contracts/server";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
@@ -49,17 +50,22 @@ import {
   connectionRouteId,
   connectionRoutes,
   credentialConnectionId,
+  credentialIdForRoute,
+  entryHostKeyFingerprint,
   entryWithLabel,
   entryWithRoutes,
   findRouteToSameAddress,
   hasSavedBearerRoute,
   isRelayLearnedRoute,
   mergeLearnedRoutes,
+  mergeVerifiedDiscoveredRoutes,
+  rememberRouteTlsTrust as updateRouteTlsTrust,
   routesAfterRemoving,
   routesAfterSignOut,
   routesWithLabel,
   upsertRoute,
   type ReportedEndpoint,
+  type VerifiedDiscoveredEndpoint,
 } from "./routes.ts";
 
 const isSshConnectionProfile = Schema.is(SshConnectionProfile);
@@ -175,6 +181,23 @@ export class EnvironmentRegistry extends Context.Service<
       Option.Option<ConnectionCatalogEntry>,
       Persistence.ConnectionPersistenceError
     >;
+    /**
+     * Saves endpoints that already passed host-proof verification. This updates
+     * an existing environment only and never pairs or creates another one.
+     */
+    readonly applyVerifiedDiscoveredEndpoints: (input: {
+      readonly environmentId: EnvironmentId;
+      readonly endpoints: ReadonlyArray<VerifiedDiscoveredEndpoint>;
+    }) => Effect.Effect<
+      Option.Option<ConnectionCatalogEntry>,
+      ConnectionAttemptError | Persistence.ConnectionPersistenceError
+    >;
+    /** Persists the TLS policy that actually connected for one saved route. */
+    readonly rememberRouteTlsTrust: (
+      environmentId: EnvironmentId,
+      routeId: string,
+      tlsTrust: DirectTlsTrust,
+    ) => Effect.Effect<void>;
     readonly removeRelayEnvironments: () => Effect.Effect<
       void,
       | Persistence.ConnectionPersistenceError
@@ -449,6 +472,8 @@ export const make = Effect.gen(function* () {
             learnRoutes: (input) => learnRoutes({ environmentId, ...input }),
             followLabel: (label) => followServerLabel(environmentId, label),
             rememberConnectedRoute: (routeId) => rememberConnectedRoute(environmentId, routeId),
+            rememberRouteTlsTrust: (routeId, tlsTrust) =>
+              persistRouteTlsTrust(environmentId, routeId, tlsTrust),
           }).pipe(
             Effect.provideService(Connectivity.Connectivity, connectivity),
             Effect.provideService(ConnectionDriver.ConnectionDriver, driver),
@@ -697,6 +722,26 @@ export const make = Effect.gen(function* () {
           yield* assertKnownAddress(incoming);
         }
         const previous = (yield* SubscriptionRef.get(entries)).get(environmentId);
+        if (previous !== undefined && registration._tag === "BearerConnectionRegistration") {
+          const pairedHostKeyFingerprint = entryHostKeyFingerprint(previous);
+          if (pairedHostKeyFingerprint !== undefined) {
+            const incomingProfile = Option.getOrNull(registered.profile);
+            const incomingHostKeyFingerprint =
+              incomingProfile?._tag === "BearerConnectionProfile"
+                ? incomingProfile.hostKeyFingerprint
+                : undefined;
+            if (incomingHostKeyFingerprint !== pairedHostKeyFingerprint) {
+              return yield* new ConnectionBlockedError({
+                reason: "configuration",
+                ...translatableDetail(
+                  msg(
+                    "That address proves a different host key. It is another device, not the paired environment.",
+                  ),
+                ),
+              });
+            }
+          }
+        }
         if (
           options?.adopt !== undefined &&
           (options.adopt !== (yield* Ref.get(relayGeneration)) ||
@@ -832,7 +877,7 @@ export const make = Effect.gen(function* () {
           let bearerChanged = false;
           if (registration._tag === "BearerConnectionRegistration") {
             const stored = yield* credentials
-              .get(registration.target.connectionId)
+              .get(credentialConnectionId(registration.target.connectionId))
               .pipe(Effect.orElseSucceed(() => Option.none<ConnectionCredential>()));
             bearerChanged =
               Option.isSome(stored) && !Equal.equals(stored.value, registration.credential);
@@ -866,7 +911,10 @@ export const make = Effect.gen(function* () {
           let bearerReplaced = false;
           if (registration._tag === "BearerConnectionRegistration") {
             const written = yield* credentials
-              .put(registration.target.connectionId, registration.credential)
+              .put(
+                credentialConnectionId(registration.target.connectionId),
+                registration.credential,
+              )
               .pipe(
                 Effect.as(true),
                 Effect.catch((error) =>
@@ -906,7 +954,7 @@ export const make = Effect.gen(function* () {
                   Option.isSome(current) &&
                   current.value.target._tag === "BearerConnectionTarget" &&
                   credentialConnectionId(current.value.target.connectionId) ===
-                    registration.target.connectionId &&
+                    credentialConnectionId(registration.target.connectionId) &&
                   current.value.httpAuthorization?._tag === "Bearer" &&
                   current.value.httpAuthorization.token !== token
                     ? Option.some(
@@ -957,13 +1005,40 @@ export const make = Effect.gen(function* () {
             return next;
           });
           if (entry !== undefined && entry.target._tag === "BearerConnectionTarget") {
-            yield* credentials.remove(entry.target.connectionId).pipe(
-              Effect.catch((error) =>
-                Effect.logWarning("Could not clear the platform bearer credential.", {
-                  environmentId,
-                  error,
-                }),
+            const remaining = yield* SubscriptionRef.get(entries);
+            const retained = new Set(
+              [...remaining.values()].flatMap((candidate) =>
+                connectionRoutes(candidate).flatMap((route) =>
+                  route.target._tag === "BearerConnectionTarget"
+                    ? [
+                        credentialIdForRoute(route),
+                        credentialConnectionId(route.target.connectionId),
+                      ]
+                    : [],
+                ),
               ),
+            );
+            const removable = new Set(
+              [
+                credentialConnectionId(entry.target.connectionId),
+                ...[
+                  { target: entry.target, profile: entry.profile },
+                  ...(entry.alternateRoutes ?? []),
+                ].flatMap((route) => [credentialIdForRoute(route)]),
+              ].filter((id) => !retained.has(id)),
+            );
+            yield* Effect.forEach(
+              removable,
+              (credentialId) =>
+                credentials.remove(credentialId).pipe(
+                  Effect.catch((error) =>
+                    Effect.logWarning("Could not clear the platform bearer credential.", {
+                      environmentId,
+                      error,
+                    }),
+                  ),
+                ),
+              { discard: true },
             );
           }
           yield* Effect.all(
@@ -1090,6 +1165,81 @@ export const make = Effect.gen(function* () {
   const allowInsecureRoutes =
     typeof globalThis.location === "undefined" || globalThis.location.protocol !== "https:";
 
+  const persistRouteUpdate = Effect.fn("EnvironmentRegistry.persistRouteUpdate")(function* (input: {
+    readonly environmentId: EnvironmentId;
+    readonly entry: ConnectionCatalogEntry;
+    readonly routes: ReadonlyArray<ConnectionRoute>;
+    readonly wakeRoutes: boolean;
+  }) {
+    const next = entryWithRoutes(input.entry, input.routes);
+    const previousProfiles = new Map(
+      connectionRoutes(input.entry).map((route) => [
+        connectionRouteId(route.target),
+        Option.getOrNull(route.profile),
+      ]),
+    );
+    for (const route of input.routes) {
+      const profile = Option.getOrNull(route.profile);
+      if (profile === null || previousProfiles.get(connectionRouteId(route.target)) === profile) {
+        continue;
+      }
+      yield* profiles.put(profile);
+    }
+    yield* registrations.setRoutes(input.environmentId, persistedRoutes(next));
+    const lease = (yield* SubscriptionRef.get(serviceScopes)).get(input.environmentId);
+    if (lease !== undefined) {
+      yield* lease.supervisor.updateEntry?.(next, { wakeRoutes: input.wakeRoutes }) ?? Effect.void;
+      yield* SubscriptionRef.update(serviceScopes, (current) =>
+        new Map(current).set(input.environmentId, { ...lease, entry: next }),
+      );
+    }
+    yield* SubscriptionRef.update(entries, (current) =>
+      new Map(current).set(input.environmentId, next),
+    );
+    return Option.some(next);
+  });
+
+  const persistRouteTlsTrustCore = Effect.fn("EnvironmentRegistry.persistRouteTlsTrust")(function* (
+    environmentId: EnvironmentId,
+    routeId: string,
+    tlsTrust: DirectTlsTrust,
+  ) {
+    return yield* withLeaseLock(
+      environmentId,
+      Effect.gen(function* () {
+        const entry = (yield* SubscriptionRef.get(entries)).get(environmentId);
+        if (entry === undefined) return;
+        const routes = connectionRoutes(entry);
+        const route = routes.find((candidate) => connectionRouteId(candidate.target) === routeId);
+        const profile = Option.getOrNull(route?.profile ?? Option.none());
+        if (profile?._tag !== "BearerConnectionProfile" || profile.tlsTrust === tlsTrust) {
+          return;
+        }
+        yield* persistRouteUpdate({
+          environmentId,
+          entry,
+          routes: updateRouteTlsTrust(routes, routeId, tlsTrust),
+          wakeRoutes: false,
+        });
+      }).pipe(Effect.uninterruptible),
+    );
+  });
+  const persistRouteTlsTrust = (
+    environmentId: EnvironmentId,
+    routeId: string,
+    tlsTrust: DirectTlsTrust,
+  ) =>
+    persistRouteTlsTrustCore(environmentId, routeId, tlsTrust).pipe(
+      Effect.catch((error) =>
+        Effect.logWarning("Could not remember the route's TLS policy.", {
+          environmentId,
+          routeId,
+          error,
+        }),
+      ),
+      Effect.asVoid,
+    );
+
   /**
    * Learned routes reuse the active route's credential, so they do not revoke pull request routing
    * trust the way a newly paired address does.
@@ -1116,39 +1266,52 @@ export const make = Effect.gen(function* () {
           allowInsecure: allowInsecureRoutes,
         });
         if (routes === null) return Option.none<ConnectionCatalogEntry>();
-        const next = entryWithRoutes(entry, routes);
-        const previousProfiles = new Map(
-          connectionRoutes(entry).map((route) => [
-            connectionRouteId(route.target),
-            Option.getOrNull(route.profile),
-          ]),
-        );
-        for (const route of routes) {
-          const profile = Option.getOrNull(route.profile);
-          if (
-            profile === null ||
-            previousProfiles.get(connectionRouteId(route.target)) === profile
-          ) {
-            continue;
-          }
-          yield* profiles.put(profile);
-        }
-        yield* registrations.setRoutes(input.environmentId, persistedRoutes(next));
-        const lease = (yield* SubscriptionRef.get(serviceScopes)).get(input.environmentId);
-        if (lease !== undefined) {
-          yield* lease.supervisor.updateEntry?.(next) ?? Effect.void;
-          yield* SubscriptionRef.update(serviceScopes, (current) =>
-            new Map(current).set(input.environmentId, { ...lease, entry: next }),
-          );
-        }
-        yield* SubscriptionRef.update(entries, (current) =>
-          new Map(current).set(input.environmentId, next),
-        );
-        return Option.some(next);
+        return yield* persistRouteUpdate({
+          environmentId: input.environmentId,
+          entry,
+          routes,
+          wakeRoutes: false,
+        });
       }).pipe(Effect.uninterruptible),
     ).pipe(
       Effect.tapError((error) =>
         Effect.logWarning("Could not save routes learned from the environment.", {
+          environmentId: input.environmentId,
+          error,
+        }),
+      ),
+    );
+  });
+
+  const applyVerifiedDiscoveredEndpoints = Effect.fn(
+    "EnvironmentRegistry.applyVerifiedDiscoveredEndpoints",
+  )(function* (input: {
+    readonly environmentId: EnvironmentId;
+    readonly endpoints: ReadonlyArray<VerifiedDiscoveredEndpoint>;
+  }) {
+    return yield* withLeaseLock(
+      input.environmentId,
+      Effect.gen(function* () {
+        if ((yield* Ref.get(platformEnvironmentIds)).has(input.environmentId)) {
+          return Option.none<ConnectionCatalogEntry>();
+        }
+        const entry = (yield* SubscriptionRef.get(entries)).get(input.environmentId);
+        if (entry === undefined) return Option.none<ConnectionCatalogEntry>();
+        const routes = mergeVerifiedDiscoveredRoutes({
+          entry,
+          endpoints: input.endpoints,
+        });
+        if (routes === null) return Option.none<ConnectionCatalogEntry>();
+        return yield* persistRouteUpdate({
+          environmentId: input.environmentId,
+          entry,
+          routes,
+          wakeRoutes: true,
+        });
+      }).pipe(Effect.uninterruptible),
+    ).pipe(
+      Effect.tapError((error) =>
+        Effect.logWarning("Could not save verified discovery routes.", {
           environmentId: input.environmentId,
           error,
         }),
@@ -1465,6 +1628,8 @@ export const make = Effect.gen(function* () {
     removeRoute,
     reorderRoutes,
     followServerLabel,
+    applyVerifiedDiscoveredEndpoints,
+    rememberRouteTlsTrust: persistRouteTlsTrust,
     removeRelayEnvironments,
     retryNow,
     setEnabled,

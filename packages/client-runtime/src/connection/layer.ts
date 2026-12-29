@@ -1,7 +1,10 @@
 import type { RelayEnvironmentStatusResponse } from "@t3tools/contracts/relay";
+import * as Cause from "effect/Cause";
+import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import * as Option from "effect/Option";
 import * as SubscriptionRef from "effect/SubscriptionRef";
@@ -18,6 +21,37 @@ import * as PlatformConnectionSource from "../platform/source.ts";
 import * as RelayEnvironmentDiscovery from "../relay/discovery.ts";
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import * as RpcSession from "../rpc/session.ts";
+import * as DirectDiscoverySource from "./directDiscovery.ts";
+import * as EnvironmentDiscovery from "./discovery.ts";
+
+const DIRECT_DISCOVERY_POLL = Duration.seconds(4);
+
+const startDirectDiscovery = Effect.fn("connection.startDirectDiscovery")(function* () {
+  const source = yield* DirectDiscoverySource.DirectDiscoverySource;
+  const discovery = yield* EnvironmentDiscovery.EnvironmentDiscovery;
+  const scan = source.scan.pipe(
+    Effect.map((services) =>
+      services.flatMap((service) => {
+        const parsed = EnvironmentDiscovery.parseDiscoveredEnvironmentService(service);
+        return parsed === null ? [] : [parsed];
+      }),
+    ),
+    Effect.flatMap(discovery.observe),
+    Effect.asVoid,
+    Effect.catchCause((cause) =>
+      Effect.logWarning("Direct environment discovery failed.", {
+        cause: Cause.pretty(cause),
+      }),
+    ),
+  );
+  yield* scan.pipe(Effect.repeat(Schedule.spaced(DIRECT_DISCOVERY_POLL)), Effect.forkScoped);
+  if (source.changes !== undefined) {
+    yield* source.changes.pipe(
+      Stream.runForEach(() => discovery.reset.pipe(Effect.andThen(scan))),
+      Effect.forkScoped,
+    );
+  }
+});
 
 const watchDiscoveredCompatibility = Effect.fn("connection.watchDiscoveredCompatibility")(
   function* () {
@@ -209,12 +243,14 @@ export function layerWithOptions(options: ConnectionLayerOptions) {
     layerDiscovery,
     layerOnboarding,
     ConnectionResolver.layer,
+    EnvironmentDiscovery.layer.pipe(Layer.provide(layerRegistry)),
   );
   const layerConnectionStartup = Layer.effectDiscard(
     Effect.gen(function* () {
       const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
       const platformSource = yield* PlatformConnectionSource.PlatformConnectionSource;
       yield* watchDiscoveredCompatibility().pipe(Effect.forkScoped);
+      yield* startDirectDiscovery().pipe(Effect.forkScoped);
       yield* registry.start;
       yield* wakeBackedOffDiscoveredEnvironments().pipe(Effect.forkScoped);
       // Platform environments are applied first, or this machine's own environment, which the

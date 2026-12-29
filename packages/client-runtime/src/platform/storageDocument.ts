@@ -8,7 +8,11 @@ import {
   ConnectionProfile,
 } from "../connection/catalog.ts";
 import { type ConnectionTarget, PersistedConnectionTarget } from "../connection/model.ts";
-import { connectionRouteId } from "../connection/routes.ts";
+import {
+  connectionRouteId,
+  credentialConnectionId,
+  credentialIdForConnection,
+} from "../connection/routes.ts";
 import * as TokenStore from "../authorization/tokenStore.ts";
 import { StoredPullRequestRoutingPermission } from "../connection/pullRequestRoutingPermissions.ts";
 
@@ -87,17 +91,51 @@ function routeKey(target: ConnectionTarget): string {
   return connectionIdOf(target) ?? target._tag;
 }
 
+function credentialIdsOf(
+  document: ConnectionCatalogDocument,
+  target: ConnectionTarget,
+): ReadonlyArray<string> {
+  switch (target._tag) {
+    case "BearerConnectionTarget": {
+      const profile = document.profiles.find((value) => value.connectionId === target.connectionId);
+      const canonical = credentialIdForConnection(target.connectionId, profile);
+      const legacy = credentialConnectionId(target.connectionId);
+      return canonical === legacy ? [canonical] : [canonical, legacy];
+    }
+    case "SshConnectionTarget":
+      return [target.connectionId];
+    case "PrimaryConnectionTarget":
+    case "RelayConnectionTarget":
+      return [];
+  }
+}
+
 function removeRouteMetadata(
   document: ConnectionCatalogDocument,
   removed: ReadonlyArray<ConnectionTarget>,
+  retained: ReadonlyArray<ConnectionTarget>,
 ): ConnectionCatalogDocument {
   const connectionIds = new Set(removed.flatMap((target) => connectionIdOf(target) ?? []));
+  const retainedConnectionIds = new Set(retained.flatMap((target) => connectionIdOf(target) ?? []));
   const relayRemoved = removed.some((target) => target._tag === "RelayConnectionTarget");
   const environmentIds = new Set(removed.map((target) => target.environmentId));
+  const removedCredentialIds = new Set(
+    removed.flatMap((target) => credentialIdsOf(document, target)),
+  );
+  const retainedCredentialIds = new Set(
+    retained.flatMap((target) => credentialIdsOf(document, target)),
+  );
   return {
     ...document,
-    profiles: document.profiles.filter((value) => !connectionIds.has(value.connectionId)),
-    credentials: document.credentials.filter((value) => !connectionIds.has(value.connectionId)),
+    profiles: document.profiles.filter(
+      (value) =>
+        !connectionIds.has(value.connectionId) || retainedConnectionIds.has(value.connectionId),
+    ),
+    credentials: document.credentials.filter(
+      (value) =>
+        !removedCredentialIds.has(value.connectionId) ||
+        retainedCredentialIds.has(value.connectionId),
+    ),
     remoteDpopTokens: relayRemoved
       ? document.remoteDpopTokens.filter((value) => !environmentIds.has(value.environmentId))
       : document.remoteDpopTokens,
@@ -133,6 +171,7 @@ export function setRoutesInCatalog(
       : document.targets.slice(0, firstIndex).filter((t) => t.environmentId !== environmentId)
           .length;
   const keptRouteIds = new Set(routes.map(connectionRouteId));
+  const nextTargets = [...others.slice(0, insertAt), ...routes, ...others.slice(insertAt)];
   const lastConnectedRoutes =
     document.lastConnectedRoutes === undefined
       ? undefined
@@ -140,8 +179,8 @@ export function setRoutesInCatalog(
           (entry) => entry.environmentId !== environmentId || keptRouteIds.has(entry.routeId),
         );
   return {
-    ...removeRouteMetadata(document, dropped),
-    targets: [...others.slice(0, insertAt), ...routes, ...others.slice(insertAt)],
+    ...removeRouteMetadata(document, dropped, nextTargets),
+    targets: nextTargets,
     ...(lastConnectedRoutes === undefined ? {} : { lastConnectedRoutes }),
   };
 }
@@ -174,7 +213,10 @@ export function registerConnectionInCatalog(
           registration.profile,
         ),
         credentials: replaceCatalogValue(next.credentials, (value) => value.connectionId, {
-          connectionId: registration.target.connectionId,
+          connectionId:
+            registration._tag === "BearerConnectionRegistration"
+              ? credentialIdForConnection(registration.target.connectionId, registration.profile)
+              : registration.target.connectionId,
           credential: registration.credential,
         }),
       };

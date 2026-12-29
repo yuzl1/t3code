@@ -92,6 +92,11 @@ interface DesktopPreparedUpdateInstallResult extends DesktopUpdateActionResult {
 const AppUpdateYmlConfig = Schema.Record(Schema.String, Schema.String);
 type AppUpdateYmlConfig = typeof AppUpdateYmlConfig.Type;
 
+export const isOfficialDesktopUpdateFeed = (feed: AppUpdateYmlConfig) =>
+  feed.provider === "github" &&
+  ((feed.owner === "pingdotgg" && feed.repo === "t3code") ||
+    (feed.owner === "yuzl1" && feed.repo === "t3code"));
+
 const UpdateInfo = Schema.Struct({
   version: Schema.String,
   // Malformed notes must not block update-state decoding; normalizeDesktopUpdateReleaseNotes validates separately.
@@ -553,10 +558,7 @@ export const make = Effect.gen(function* () {
     ? yield* dpkgOwnsExecutable()
     : Option.isSome(config.appImagePath);
 
-  const officialFeed = Option.exists(
-    appUpdateYmlConfig,
-    (feed) => feed.provider === "github" && feed.owner === "pingdotgg" && feed.repo === "t3code",
-  );
+  const officialFeed = Option.exists(appUpdateYmlConfig, isOfficialDesktopUpdateFeed);
   // AUR also unpacks AppImages. Leave system-owned copies to their package manager.
   const userId = yield* HostProcess.UserId;
   const manualInstall =

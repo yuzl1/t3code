@@ -71,6 +71,7 @@ const makeConfig = (baseDir: string) =>
       otlpLogsExport: DEFAULT_SIGNAL_EXPORT,
       mode: "web",
       port: 0,
+      directPort: 0,
       host: "127.0.0.1",
       cwd: process.cwd(),
       baseDir,

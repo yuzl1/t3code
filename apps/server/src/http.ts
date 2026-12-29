@@ -79,6 +79,7 @@ import {
   failEnvironmentInternal,
 } from "./auth/http.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
+import * as DirectTransportIdentity from "./environment/DirectTransportIdentity.ts";
 import {
   browserApiCorsAllowedHeaders,
   browserApiCorsAllowedMethods,
@@ -728,13 +729,34 @@ export const layerServerEnvironmentHttpApi = HttpApiBuilder.group(
   "metadata",
   Effect.fnUntraced(function* (handlers) {
     const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
-    return handlers.handle(
-      "descriptor",
-      Effect.fn("environment.metadata.descriptor")(function* (args) {
-        yield* annotateEnvironmentRequest(args.endpoint.identifier);
-        return yield* serverEnvironment.getDescriptor;
-      }, traceRelayRequest),
+    const transportIdentity = yield* Effect.serviceOption(
+      DirectTransportIdentity.DirectTransportIdentity,
     );
+    return handlers
+      .handle(
+        "descriptor",
+        Effect.fn("environment.metadata.descriptor")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.identifier);
+          return yield* serverEnvironment.getDescriptor;
+        }, traceRelayRequest),
+      )
+      .handle(
+        "hostProof",
+        Effect.fn("environment.metadata.hostProof")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.identifier);
+          if (Option.isNone(transportIdentity)) {
+            return { _tag: "HostProofUnavailable" as const };
+          }
+          const environmentId = yield* serverEnvironment.getEnvironmentId;
+          if (args.query.environmentId !== environmentId) {
+            return { _tag: "HostProofUnavailable" as const };
+          }
+          return yield* transportIdentity.value.signHostProof({
+            environmentId,
+            nonce: args.query.nonce,
+          });
+        }, traceRelayRequest),
+      );
   }),
 );
 

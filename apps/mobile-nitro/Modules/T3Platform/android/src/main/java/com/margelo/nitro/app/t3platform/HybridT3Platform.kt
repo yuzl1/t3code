@@ -113,6 +113,71 @@ class HybridT3Platform : HybridT3PlatformSpec() {
   override fun takePrefetchedGet(url: String): Promise<PrefetchedHttpResponse?> =
     Promise.async { AndroidStartupPrefetch.take(url) }
 
+  override fun scanDirectEnvironments(): Promise<Array<ScannedDirectEnvironment>> =
+    Promise.async {
+      T3DirectTransport.scan()
+        .map { service ->
+          ScannedDirectEnvironment(
+            name = service.name,
+            serviceType = service.serviceType,
+            serviceDomain = service.serviceDomain,
+            serviceInterface = service.serviceInterface,
+            connectAddress = service.connectAddress,
+            host = service.host,
+            port = service.port.toDouble(),
+            txtJson = JSONObject(service.txt).toString(),
+            transport = service.transport,
+          )
+        }
+        .toTypedArray()
+    }
+
+  override fun sendDirectHttp(
+    request: DirectHttpRequest,
+    body: ArrayBuffer,
+  ): Promise<DirectHttpResponse> =
+    Promise.async {
+      val headers =
+        if (request.headersJson.isEmpty()) {
+          emptyMap()
+        } else {
+          val parsed = JSONObject(request.headersJson)
+          val result = LinkedHashMap<String, String>()
+          for (name in parsed.keys()) {
+            val value = parsed.opt(name)
+            if (value !is String) throw IllegalArgumentException("Invalid direct HTTP headers JSON")
+            result[name] = value
+          }
+          result
+        }
+      val route =
+        T3DirectRoute(
+          hostKeyFingerprint = request.hostKeyFingerprint,
+          tlsTrust = request.tlsTrust,
+          transport = request.transport,
+          serviceName = request.serviceName,
+          serviceType = request.serviceType,
+          serviceDomain = request.serviceDomain,
+          serviceInterface = request.serviceInterface,
+          connectAddress = request.connectAddress,
+        )
+      val response =
+        T3DirectTransport.sendHttp(
+          route = route,
+          method = request.method,
+          url = request.url,
+          headers = headers,
+          body = body.toByteArray(),
+        )
+      DirectHttpResponse(
+        status = response.status.toDouble(),
+        statusText = response.statusText,
+        headersJson = JSONObject(response.headers).toString(),
+        body = ArrayBuffer.copy(ByteBuffer.wrap(response.body)),
+        url = response.url,
+      )
+    }
+
   override fun randomBytes(length: Double): ArrayBuffer {
     val bytes = ByteArray(length.toInt())
     random.nextBytes(bytes)
@@ -879,6 +944,18 @@ private object AndroidStartupPrefetch {
       for (i in 0 until arr.length()) {
         val p = arr.optJSONObject(i) ?: continue
         if (p.optString("_tag") != "BearerConnectionProfile") continue
+        val routeKeys =
+          arrayOf(
+            "hostKeyFingerprint",
+            "tlsTrust",
+            "transport",
+            "serviceName",
+            "serviceType",
+            "serviceDomain",
+            "serviceInterface",
+            "connectAddress",
+          )
+        if (routeKeys.any { key -> p.optString(key).isNotEmpty() }) continue
         val connId = p.optString("connectionId")
         val httpBase = p.optString("httpBaseUrl")
         if (connId.isNotEmpty() && httpBase.isNotEmpty()) profileById[connId] = httpBase

@@ -45,6 +45,7 @@ import {
   decodeSparseServerSettings,
 } from "./settings.ts";
 import { DesktopUpdateChannelSchema } from "./ipc.ts";
+import { HostIdentityFingerprint } from "./hostProof.ts";
 
 const KeybindingsMalformedConfigIssue = Schema.Struct({
   kind: Schema.Literal("keybindings.malformed-config"),
@@ -1178,13 +1179,30 @@ export function environmentThemeFileHasColors(file: EnvironmentThemeFile): boole
   );
 }
 
-/** tailnet means this machine's Tailscale interface; other private addresses are lan. */
-export const ServerDirectEndpointKind = Schema.Literals(["lan", "tailnet"]);
+/** tailnet means this machine's Tailscale interface; usb/awdl/remote are direct transport hints. */
+export const ServerDirectEndpointKind = Schema.Literals([
+  "lan",
+  "usb",
+  "awdl",
+  "tailnet",
+  "remote",
+]);
 export type ServerDirectEndpointKind = typeof ServerDirectEndpointKind.Type;
+
+/**
+ * `pinned-host` authenticates the TLS leaf against the paired host key over
+ * TLS 1.3. `system-ca` accepts an operator-provided HTTPS/Tailscale endpoint
+ * and authenticates the environment through host proof.
+ */
+export const DirectTlsTrust = Schema.Literals(["pinned-host", "system-ca"]);
+export type DirectTlsTrust = typeof DirectTlsTrust.Type;
 
 export const ServerDirectEndpoint = Schema.Struct({
   kind: ServerDirectEndpointKind,
   httpBaseUrl: TrimmedNonEmptyString,
+  /** Stable P-256 host key identity the endpoint should prove before credentials are sent. */
+  hostKeyFingerprint: Schema.optionalKey(HostIdentityFingerprint),
+  tlsTrust: Schema.optionalKey(DirectTlsTrust),
 });
 export type ServerDirectEndpoint = typeof ServerDirectEndpoint.Type;
 

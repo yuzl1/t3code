@@ -7,16 +7,21 @@ import {
 } from "@t3tools/shared/hostClassification";
 import { parseUrl } from "@t3tools/shared/url";
 import type { DesktopSshEnvironmentTarget } from "@t3tools/contracts/ipc";
+import type { DirectTlsTrust, ServerDirectEndpointKind } from "@t3tools/contracts/server";
 import * as Option from "effect/Option";
 
 import {
   BearerConnectionProfile,
   type ConnectionCatalogEntry,
+  type ConnectionProfile,
   type ConnectionRoute,
+  resolveRouteTlsTrust,
+  serviceRouteForProfile,
 } from "./catalog.ts";
 import {
   BearerConnectionTarget,
   type ConnectionTarget,
+  type DirectServiceRoute,
   type PreparedConnection,
   PrimaryConnectionTarget,
   RelayConnectionTarget,
@@ -28,9 +33,12 @@ import type { M } from "gt-i18n";
 export type ConnectionRouteKind =
   | "relay"
   | "loopback"
+  | "usb"
+  | "awdl"
   | "lan"
   | "tailnet"
   | "vpn"
+  | "remote"
   | "public"
   | "ssh";
 
@@ -48,7 +56,9 @@ export function connectionRouteId(target: ConnectionTarget): string {
   }
 }
 
-export function connectionRoutes(entry: ConnectionCatalogEntry): ReadonlyArray<ConnectionRoute> {
+export function connectionRoutes(
+  entry: Pick<ConnectionCatalogEntry, "target" | "profile" | "alternateRoutes">,
+): ReadonlyArray<ConnectionRoute> {
   return [{ target: entry.target, profile: entry.profile }, ...(entry.alternateRoutes ?? [])];
 }
 
@@ -132,6 +142,56 @@ export function directAddressKind(hostname: string, tailscale = false) {
     : "public";
 }
 
+export function hostCredentialConnectionId(
+  environmentId: string,
+  hostKeyFingerprint: string,
+): string {
+  return `host:${environmentId}:${hostKeyFingerprint}`;
+}
+
+export function bearerConnectionId(
+  environmentId: string,
+  httpBaseUrl: string,
+  hostKeyFingerprint?: string,
+  service?: DirectServiceRoute,
+): string {
+  const serviceKey = directServiceKey(service);
+  const route = `bearer:${environmentId}:${new URL(httpBaseUrl).origin}${
+    serviceKey === null ? "" : `#svc=${encodeURIComponent(serviceKey)}`
+  }`;
+  return hostKeyFingerprint === undefined
+    ? route
+    : `${route}@${hostCredentialConnectionId(environmentId, hostKeyFingerprint)}`;
+}
+
+export function credentialIdForRoute(route: ConnectionRoute): string {
+  return credentialIdForConnection(
+    connectionRouteId(route.target),
+    Option.getOrNull(route.profile),
+  );
+}
+
+export function credentialIdForConnection(
+  connectionId: string,
+  profile?: ConnectionProfile | null,
+): string {
+  return profile?._tag === "BearerConnectionProfile" && profile.hostKeyFingerprint !== undefined
+    ? hostCredentialConnectionId(profile.environmentId, profile.hostKeyFingerprint)
+    : credentialConnectionId(connectionId);
+}
+
+export function entryHostKeyFingerprint(
+  entry: Pick<ConnectionCatalogEntry, "target" | "profile" | "alternateRoutes">,
+): string | undefined {
+  for (const route of connectionRoutes(entry)) {
+    const profile = Option.getOrNull(route.profile);
+    if (profile?._tag === "BearerConnectionProfile" && profile.hostKeyFingerprint !== undefined) {
+      return profile.hostKeyFingerprint;
+    }
+  }
+  return undefined;
+}
+
 export function connectionRouteKind(route: ConnectionRoute): ConnectionRouteKind {
   switch (route.target._tag) {
     case "RelayConnectionTarget":
@@ -143,6 +203,20 @@ export function connectionRouteKind(route: ConnectionRoute): ConnectionRouteKind
       const hostname = routeHostname(route);
       if (hostname === null) return "public";
       const profile = Option.getOrNull(route.profile);
+      if (profile?._tag === "BearerConnectionProfile") {
+        switch (profile.transport) {
+          case "usb":
+            return "usb";
+          case "awdl":
+            return "awdl";
+          case "remote":
+            return "remote";
+          case "lan":
+            return "lan";
+          case "tailnet":
+            return "tailnet";
+        }
+      }
       return directAddressKind(
         hostname,
         profile?._tag === "BearerConnectionProfile" && profile.network === "tailscale",
@@ -151,14 +225,12 @@ export function connectionRouteKind(route: ConnectionRoute): ConnectionRouteKind
   }
 }
 
-/**
- * Whether the route's address reaches the same machine on every network: TLS
- * proves who answers, and loopback cannot move. Any other plain http address,
- * a tailnet one too once Tailscale is down, can belong to another machine after
- * a network change, so an answer from it is not kept.
- */
+/** A moving address keeps its host only when it is loopback or pinned to a verified host key. */
 export function routeKeepsItsHost(route: ConnectionRoute): boolean {
-  if (routeHttpBaseUrl(route)?.startsWith("https:") === true) return true;
+  const profile = Option.getOrNull(route.profile);
+  if (profile?._tag === "BearerConnectionProfile" && profile.hostKeyFingerprint !== undefined) {
+    return routeHttpBaseUrl(route)?.startsWith("https:") === true;
+  }
   return connectionRouteKind(route) === "loopback";
 }
 
@@ -205,12 +277,15 @@ export function isNearbyAddress(httpBaseUrl: string): boolean {
 
 const ROUTE_KIND_RANK: Record<ConnectionRouteKind, number> = {
   loopback: 0,
-  lan: 1,
-  tailnet: 2,
-  vpn: 2,
-  public: 3,
-  ssh: 4,
-  relay: 5,
+  usb: 1,
+  awdl: 2,
+  lan: 3,
+  tailnet: 4,
+  vpn: 5,
+  remote: 6,
+  public: 7,
+  ssh: 8,
+  relay: 9,
 };
 
 export function insertRoute(
@@ -245,11 +320,27 @@ export function findRouteToSameAddress(
   routes: ReadonlyArray<ConnectionRoute>,
   route: ConnectionRoute,
 ): ConnectionRoute | undefined {
-  const key = routeAddressKey(route);
-  return key === null ? undefined : routes.find((existing) => routeAddressKey(existing) === key);
+  const baseKey = routeAddressBaseKey(route);
+  if (baseKey === null) return undefined;
+  const serviceKey = routeAddressServiceKey(route);
+  const sameBase = routes.filter((existing) => routeAddressBaseKey(existing) === baseKey);
+  if (serviceKey !== null) {
+    const exact = sameBase.find(
+      (existing) =>
+        routeAddressServiceKey(existing) !== null &&
+        routeAddressServiceKey(existing) === serviceKey,
+    );
+    if (exact !== undefined) return exact;
+  }
+  // A catalog saved before Bonjour metadata existed has no service key. Keep
+  // matching it by URL, while preserving separately advertised services on
+  // the same origin when both sides carry metadata.
+  return sameBase.find(
+    (existing) => serviceKey === null || routeAddressServiceKey(existing) === null,
+  );
 }
 
-function routeAddressKey(route: ConnectionRoute): string | null {
+function routeAddressBaseKey(route: ConnectionRoute): string | null {
   const profile = Option.getOrNull(route.profile);
   switch (profile?._tag) {
     case "BearerConnectionProfile":
@@ -261,17 +352,28 @@ function routeAddressKey(route: ConnectionRoute): string | null {
   }
 }
 
+function routeAddressServiceKey(route: ConnectionRoute): string | null {
+  const profile = Option.getOrNull(route.profile);
+  return profile?._tag === "BearerConnectionProfile"
+    ? directServiceKey(serviceRouteForProfile(profile))
+    : null;
+}
+
 export const T3_CONNECT_NAME = "T3 Connect";
 
 /** What a direct address is called; a public one by its hostname. */
 export function addressLabelText(
-  kind: ReturnType<typeof directAddressKind>,
+  kind: Exclude<ConnectionRouteKind, "relay" | "ssh">,
   httpBaseUrl: string | null,
   resolve: M = mSource,
 ): string {
   switch (kind) {
     case "loopback":
       return resolve(msg("This device"));
+    case "usb":
+      return resolve(msg("USB"));
+    case "awdl":
+      return resolve(msg("Direct"));
     case "lan":
       return "LAN";
     case "tailnet":
@@ -282,6 +384,8 @@ export function addressLabelText(
         : "Tailscale";
     case "vpn":
       return "VPN";
+    case "remote":
+      return resolve(msg("Remote Access"));
     case "public":
       return (
         (httpBaseUrl === null ? null : (parseUrl(httpBaseUrl)?.hostname ?? null)) ??
@@ -334,6 +438,71 @@ export function mergeLearnedRoutes(input: {
   /** Plain HTTP routes are unusable from an HTTPS page (mixed content). */
   readonly allowInsecure: boolean;
 }): ReadonlyArray<ConnectionRoute> | null {
+  return mergeReportedRoutes({ ...input, reconcileRemoteRoutes: true });
+}
+
+export interface VerifiedDiscoveredEndpoint {
+  readonly environmentId: ConnectionRoute["target"]["environmentId"];
+  readonly httpBaseUrl: string;
+  readonly hostKeyFingerprint: string;
+  readonly kind?: ServerDirectEndpointKind;
+  readonly tlsTrust?: DirectTlsTrust;
+  readonly service?: DirectServiceRoute;
+}
+
+/**
+ * Adds host-proofed discovery routes without repairing or creating an environment.
+ * Endpoints must prove the saved host key, and existing routes are never erased.
+ */
+export function mergeVerifiedDiscoveredRoutes(input: {
+  readonly entry: ConnectionCatalogEntry;
+  readonly endpoints: ReadonlyArray<VerifiedDiscoveredEndpoint>;
+}): ReadonlyArray<ConnectionRoute> | null {
+  const { entry } = input;
+  const knownHostKeyFingerprint = entryHostKeyFingerprint(entry);
+  if (knownHostKeyFingerprint === undefined) return null;
+  const credentialSource = connectionRoutes(entry).find((route) => {
+    const profile = Option.getOrNull(route.profile);
+    return (
+      route.target._tag === "BearerConnectionTarget" &&
+      profile?._tag === "BearerConnectionProfile" &&
+      profile.hostKeyFingerprint === knownHostKeyFingerprint
+    );
+  });
+  if (credentialSource === undefined) return null;
+  const verified = input.endpoints.flatMap((endpoint): ReadonlyArray<ReportedEndpoint> => {
+    if (
+      endpoint.environmentId !== entry.target.environmentId ||
+      endpoint.hostKeyFingerprint !== knownHostKeyFingerprint
+    ) {
+      return [];
+    }
+    return [
+      {
+        httpBaseUrl: endpoint.httpBaseUrl,
+        ...(endpoint.kind === undefined ? {} : { kind: endpoint.kind }),
+        ...(endpoint.tlsTrust === undefined ? {} : { tlsTrust: endpoint.tlsTrust }),
+        ...(endpoint.service === undefined ? {} : { service: endpoint.service }),
+      },
+    ];
+  });
+  if (verified.length === 0) return null;
+  return mergeReportedRoutes({
+    entry,
+    activeRoute: credentialSource,
+    reported: verified,
+    allowInsecure: false,
+    reconcileRemoteRoutes: false,
+  });
+}
+
+function mergeReportedRoutes(input: {
+  readonly entry: ConnectionCatalogEntry;
+  readonly activeRoute: ConnectionRoute;
+  readonly reported: ReadonlyArray<ReportedEndpoint>;
+  readonly allowInsecure: boolean;
+  readonly reconcileRemoteRoutes: boolean;
+}): ReadonlyArray<ConnectionRoute> | null {
   const { entry } = input;
   const active = input.activeRoute.target;
   const saved = connectionRoutes(entry);
@@ -341,6 +510,10 @@ export function mergeLearnedRoutes(input: {
     return null;
   }
   const activeProfile = Option.getOrNull(input.activeRoute.profile);
+  const knownHostKeyFingerprint =
+    (activeProfile?._tag === "BearerConnectionProfile"
+      ? activeProfile.hostKeyFingerprint
+      : undefined) ?? entryHostKeyFingerprint(entry);
   const authorization =
     active._tag === "RelayConnectionTarget" ||
     (activeProfile?._tag === "BearerConnectionProfile" &&
@@ -349,53 +522,112 @@ export function mergeLearnedRoutes(input: {
       : undefined;
   const sharedCredential =
     authorization === undefined && active._tag === "BearerConnectionTarget"
-      ? credentialConnectionId(active.connectionId)
+      ? knownHostKeyFingerprint !== undefined
+        ? hostCredentialConnectionId(active.environmentId, knownHostKeyFingerprint)
+        : credentialConnectionId(active.connectionId)
       : undefined;
-  const reported = new Map<string, URL>();
+  const reported = new Map<string, ReportedRouteEndpoint>();
   const tailscaleOrigins = new Set<string>();
   for (const endpoint of input.reported) {
-    let url: URL;
-    try {
-      url = new URL(endpoint.httpBaseUrl);
-    } catch {
+    if (
+      knownHostKeyFingerprint !== undefined &&
+      endpoint.hostKeyFingerprint !== undefined &&
+      endpoint.hostKeyFingerprint !== knownHostKeyFingerprint
+    ) {
       continue;
     }
-    if (url.protocol !== "http:" && url.protocol !== "https:") continue;
+    const url = parseReportedEndpointUrl(endpoint.httpBaseUrl);
+    if (url === null) continue;
     if (url.protocol === "http:" && !input.allowInsecure) continue;
     // A loopback address names whichever device opens it, never the server.
     if (isLocalLoopbackHost(url.hostname)) continue;
-    reported.set(url.origin, url);
+    const normalizedService = normalizeDirectService(endpoint.service);
+    reported.set(reportedRouteKey(url.origin, normalizedService), {
+      url,
+      ...(endpoint.kind === undefined ? {} : { kind: endpoint.kind }),
+      ...(endpoint.tlsTrust === undefined ? {} : { tlsTrust: endpoint.tlsTrust }),
+      ...(normalizedService === undefined ? {} : { service: normalizedService }),
+    });
     if (endpoint.kind === "tailnet") tailscaleOrigins.add(url.origin);
   }
-  const normalized = (url: string) => url.replace(/\/+$/, "");
-  const known = new Set(
-    saved.flatMap((route) => {
-      const url = routeHttpBaseUrl(route);
-      return url === null || isLearned(route) ? [] : [normalized(url)];
-    }),
-  );
-  const kept = saved.flatMap((route): ReadonlyArray<ConnectionRoute> => {
-    const url = routeHttpBaseUrl(route);
-    if (!isLearned(route)) {
-      return [
-        url === null || !reported.has(normalized(url))
-          ? route
-          : withNetwork(route, tailscaleOrigins.has(normalized(url))),
-      ];
+  const kept: Array<ConnectionRoute> = [];
+  const representedReportedKeys = new Set<string>();
+  const keptLearnedRoutes = new Set<string>();
+  for (const route of saved) {
+    const origin = parseRouteOrigin(route);
+    const routeProfile = Option.getOrNull(route.profile);
+    const routeService =
+      routeProfile?._tag === "BearerConnectionProfile"
+        ? normalizeDirectService(serviceRouteForProfile(routeProfile))
+        : undefined;
+    const endpointEntry =
+      origin === null
+        ? undefined
+        : findReportedEndpointForRoute({
+            origin,
+            routeService,
+            transport:
+              routeProfile?._tag === "BearerConnectionProfile" ? routeProfile.transport : undefined,
+            reported,
+            represented: representedReportedKeys,
+          });
+    const endpoint = endpointEntry?.endpoint;
+    // The server reports its configured Remote Access addresses even when
+    // unreachable. Once it stops reporting one, only a manual route survives.
+    if (
+      input.reconcileRemoteRoutes &&
+      isLearned(route) &&
+      routeProfile?._tag === "BearerConnectionProfile" &&
+      routeProfile.transport === "remote" &&
+      endpoint === undefined
+    ) {
+      continue;
     }
-    if (url === null || !reported.has(normalized(url)) || known.has(normalized(url))) return [];
-    if (sendsTokenInClear(saved, route, tailscaleOrigins.has(normalized(url)))) return [];
-    known.add(normalized(url));
-    return [withNetwork(route, tailscaleOrigins.has(normalized(url)))];
-  });
+    const candidate =
+      endpoint === undefined
+        ? route
+        : withRouteMetadata(route, {
+            ...(endpoint.kind === undefined ? {} : { tailscale: endpoint.kind === "tailnet" }),
+            ...(knownHostKeyFingerprint === undefined
+              ? {}
+              : { hostKeyFingerprint: knownHostKeyFingerprint }),
+            ...(endpoint.kind === undefined ? {} : { transport: endpoint.kind }),
+            ...(endpoint.tlsTrust === undefined ? {} : { tlsTrust: endpoint.tlsTrust }),
+            ...(endpoint.service === undefined ? {} : { service: endpoint.service }),
+          });
+    if (isLearned(candidate)) {
+      const candidateProfile = Option.getOrNull(candidate.profile);
+      const tailscale =
+        endpoint?.kind === "tailnet" ||
+        (candidateProfile?._tag === "BearerConnectionProfile" &&
+          candidateProfile.network === "tailscale");
+      if (sendsTokenInClear(saved, candidate, tailscale)) continue;
+      const key = discoveredRouteKey(candidate);
+      if (key !== null) {
+        if (keptLearnedRoutes.has(key)) continue;
+        keptLearnedRoutes.add(key);
+      }
+    }
+    if (endpointEntry !== undefined) representedReportedKeys.add(endpointEntry.key);
+    kept.push(candidate);
+  }
   let next: ReadonlyArray<ConnectionRoute> = kept;
-  for (const url of reported.values()) {
-    if (known.has(url.origin)) continue;
+  for (const [reportedKey, endpoint] of reported) {
+    const url = endpoint.url;
+    const origin = url.origin;
+    if (representedReportedKeys.has(reportedKey)) continue;
+    const discoveredKey = discoveredEndpointKey(
+      origin,
+      authorization,
+      sharedCredential,
+      endpoint.service,
+    );
+    if (keptLearnedRoutes.has(discoveredKey)) continue;
     if (
       url.protocol === "http:" &&
       sharedCredential !== undefined &&
       !tailscaleOrigins.has(url.origin) &&
-      !tokenAllowsPlainHttp(saved, sharedCredential)
+      !tokenAllowsPlainHttp(next, sharedCredential)
     ) {
       continue;
     }
@@ -404,6 +636,7 @@ export function mergeLearnedRoutes(input: {
       entry.target.environmentId,
       url.origin,
       sharedCredential,
+      endpoint.service,
     );
     next = insertRoute(next, {
       target: new BearerConnectionTarget({
@@ -420,19 +653,250 @@ export function mergeLearnedRoutes(input: {
           wsBaseUrl: `${url.protocol === "https:" ? "wss:" : "ws:"}//${url.host}/`,
           learned: true,
           ...(authorization === undefined ? {} : { authorization }),
-          ...(tailscaleOrigins.has(url.origin) ? { network: "tailscale" as const } : {}),
+          ...(tailscaleOrigins.has(origin) ? { network: "tailscale" as const } : {}),
+          ...(knownHostKeyFingerprint === undefined
+            ? {}
+            : { hostKeyFingerprint: knownHostKeyFingerprint }),
+          ...(endpoint.tlsTrust === undefined ? {} : { tlsTrust: endpoint.tlsTrust }),
+          ...(isTransportKind(endpoint.kind) ? { transport: endpoint.kind } : {}),
+          ...(endpoint.service?.serviceName === undefined
+            ? {}
+            : { serviceName: endpoint.service.serviceName }),
+          ...(endpoint.service?.serviceType === undefined
+            ? {}
+            : { serviceType: endpoint.service.serviceType }),
+          ...(endpoint.service?.serviceDomain === undefined
+            ? {}
+            : { serviceDomain: endpoint.service.serviceDomain }),
+          ...(endpoint.service?.serviceInterface === undefined
+            ? {}
+            : { serviceInterface: endpoint.service.serviceInterface }),
+          ...(endpoint.service?.connectAddress === undefined
+            ? {}
+            : { connectAddress: endpoint.service.connectAddress }),
         }),
       ),
     });
+    keptLearnedRoutes.add(discoveredKey);
+    representedReportedKeys.add(reportedKey);
   }
   const signature = (routes: ReadonlyArray<ConnectionRoute>) =>
     routes
-      .map(
-        (route) =>
-          `${connectionRouteId(route.target)} ${routeHttpBaseUrl(route) ?? ""} ${connectionRouteKind(route)}`,
-      )
+      .map((route) => {
+        const profile = Option.getOrNull(route.profile);
+        return [
+          connectionRouteId(route.target),
+          routeHttpBaseUrl(route) ?? "",
+          connectionRouteKind(route),
+          credentialIdForRoute(route),
+          profile?._tag === "BearerConnectionProfile"
+            ? `${profile.authorization ?? ""}/${profile.network ?? ""}/${profile.transport ?? ""}/${profile.hostKeyFingerprint ?? ""}/${resolveRouteTlsTrust(profile) ?? ""}/${directServiceKey(serviceRouteForProfile(profile)) ?? ""}`
+            : "",
+        ].join("\u0000");
+      })
       .join("\n");
+  if (next.length === 0) return null;
   return signature(saved) === signature(next) ? null : next;
+}
+
+function discoveredEndpointKey(
+  origin: string,
+  authorization: "t3-connect" | undefined,
+  sharedCredential: string | undefined,
+  service?: DirectServiceRoute,
+): string {
+  return [
+    origin,
+    authorization ?? "",
+    sharedCredential ?? "",
+    directServiceKey(service) ?? "",
+  ].join("\u0000");
+}
+
+function discoveredRouteKey(route: ConnectionRoute): string | null {
+  if (route.target._tag !== "BearerConnectionTarget") return null;
+  const profile = Option.getOrNull(route.profile);
+  if (profile?._tag !== "BearerConnectionProfile") return null;
+  const origin = parseRouteOrigin(route);
+  if (origin === null) return null;
+  const service = normalizeDirectService(serviceRouteForProfile(profile));
+  if (profile.authorization === "t3-connect") {
+    return discoveredEndpointKey(origin, "t3-connect", undefined, service);
+  }
+  return discoveredEndpointKey(origin, undefined, credentialIdForRoute(route), service);
+}
+
+function parseReportedEndpointUrl(value: string): URL | null {
+  try {
+    const url = new URL(value);
+    if (
+      (url.protocol !== "http:" && url.protocol !== "https:") ||
+      url.username.length > 0 ||
+      url.password.length > 0 ||
+      url.pathname !== "/" ||
+      url.search.length > 0 ||
+      url.hash.length > 0
+    ) {
+      return null;
+    }
+    return url;
+  } catch {
+    return null;
+  }
+}
+
+function parseRouteOrigin(route: ConnectionRoute): string | null {
+  const httpBaseUrl = routeHttpBaseUrl(route);
+  if (httpBaseUrl === null) return null;
+  return parseReportedEndpointUrl(httpBaseUrl)?.origin ?? null;
+}
+
+interface ReportedRouteEndpoint {
+  readonly url: URL;
+  readonly kind?: ServerDirectEndpointKind;
+  readonly tlsTrust?: DirectTlsTrust;
+  readonly service?: DirectServiceRoute;
+}
+
+function normalizeDirectService(
+  service: DirectServiceRoute | undefined,
+): DirectServiceRoute | undefined {
+  if (service === undefined) return undefined;
+  const serviceName = service.serviceName?.trim();
+  const serviceType = service.serviceType?.trim();
+  const serviceDomain = service.serviceDomain?.trim();
+  const rawInterface = service.serviceInterface?.trim();
+  const serviceInterface =
+    rawInterface === undefined || rawInterface.length === 0 ? undefined : rawInterface;
+  if (
+    serviceInterface !== undefined &&
+    (serviceInterface.length > 64 || /[^A-Za-z0-9_.:-]/u.test(serviceInterface))
+  ) {
+    return undefined;
+  }
+  const connectAddress = normalizeConnectAddress(service.connectAddress);
+  if (connectAddress === null) return undefined;
+  if (!serviceName && !serviceType && !serviceDomain && !serviceInterface && !connectAddress) {
+    return undefined;
+  }
+  return {
+    ...(serviceName ? { serviceName } : {}),
+    ...(serviceType ? { serviceType } : {}),
+    ...(serviceDomain ? { serviceDomain } : {}),
+    ...(serviceInterface ? { serviceInterface } : {}),
+    ...(connectAddress ? { connectAddress } : {}),
+  };
+}
+
+const IPV4_LITERAL_PATTERN = /^(?:\d{1,3}\.){3}\d{1,3}$/u;
+const IPV6_LITERAL_PATTERN = /^[\da-f:.]+$/iu;
+const CONNECT_SCOPE_PATTERN = /^[A-Za-z0-9_.:-]{1,64}$/u;
+const CONNECT_HOST_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$/u;
+
+function isIpv4Literal(value: string): boolean {
+  if (!IPV4_LITERAL_PATTERN.test(value)) return false;
+  return value.split(".").every((part) => {
+    const parsed = Number.parseInt(part, 10);
+    return parsed >= 0 && parsed <= 255 && String(parsed) === part;
+  });
+}
+
+function isIpv6Literal(value: string): boolean {
+  if (!value.includes(":") || !IPV6_LITERAL_PATTERN.test(value)) return false;
+  try {
+    return new URL(`http://[${value}]/`).hostname.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validates the address a direct transport dials while the route URL keeps
+ * its advertised hostname. Returns `undefined` for an absent/blank value and
+ * `null` for an invalid one.
+ */
+export function normalizeConnectAddress(value: string | undefined): string | undefined | null {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return undefined;
+  if (trimmed.length > 253 || /[\s/?#@]/u.test(trimmed)) return null;
+  const percent = trimmed.indexOf("%");
+  const host = percent === -1 ? trimmed : trimmed.slice(0, percent);
+  const scope = percent === -1 ? undefined : trimmed.slice(percent + 1);
+  if (percent !== -1 && (scope === undefined || !CONNECT_SCOPE_PATTERN.test(scope))) return null;
+  if (host.length === 0) return null;
+  if (isIpv6Literal(host)) {
+    const normalized = host.toLowerCase();
+    return scope === undefined ? normalized : `${normalized}%${scope.toLowerCase()}`;
+  }
+  if (scope !== undefined) return null;
+  if (isIpv4Literal(host)) return host;
+  if (!CONNECT_HOST_PATTERN.test(host) || host.includes("..")) return null;
+  return host.toLowerCase();
+}
+
+export function directServiceKey(service: DirectServiceRoute | undefined): string | null {
+  const normalized = normalizeDirectService(service);
+  if (normalized === undefined) return null;
+  return JSON.stringify([
+    normalized.serviceName ?? null,
+    normalized.serviceType ?? null,
+    normalized.serviceDomain ?? null,
+    normalized.serviceInterface ?? null,
+    normalized.connectAddress ?? null,
+  ]);
+}
+
+function reportedRouteKey(origin: string, service: DirectServiceRoute | undefined): string {
+  const serviceKey = directServiceKey(service);
+  return serviceKey === null ? origin : `${origin}\u0000${serviceKey}`;
+}
+
+function findReportedEndpointForRoute(input: {
+  readonly origin: string;
+  readonly routeService: DirectServiceRoute | undefined;
+  readonly transport: BearerConnectionProfile["transport"] | undefined;
+  readonly reported: ReadonlyMap<string, ReportedRouteEndpoint>;
+  readonly represented: ReadonlySet<string>;
+}): { readonly key: string; readonly endpoint: ReportedRouteEndpoint } | undefined {
+  if (input.routeService !== undefined) {
+    const exactKey = reportedRouteKey(input.origin, input.routeService);
+    const exact = input.reported.get(exactKey);
+    if (exact !== undefined && !input.represented.has(exactKey)) {
+      return { key: exactKey, endpoint: exact };
+    }
+    const generic = input.reported.get(input.origin);
+    if (generic !== undefined && !input.represented.has(input.origin)) {
+      return { key: input.origin, endpoint: generic };
+    }
+    const sameTransport = [...input.reported.entries()].find(
+      ([key, endpoint]) =>
+        !input.represented.has(key) &&
+        endpoint.url.origin === input.origin &&
+        endpoint.service !== undefined &&
+        input.transport !== undefined &&
+        endpoint.kind === input.transport,
+    );
+    return sameTransport === undefined
+      ? undefined
+      : { key: sameTransport[0], endpoint: sameTransport[1] };
+  }
+
+  const generic = input.reported.get(input.origin);
+  if (generic !== undefined && !input.represented.has(input.origin)) {
+    return { key: input.origin, endpoint: generic };
+  }
+  const candidates = [...input.reported.entries()].filter(
+    ([key, endpoint]) =>
+      !input.represented.has(key) &&
+      endpoint.url.origin === input.origin &&
+      endpoint.service !== undefined,
+  );
+  const selected =
+    candidates.find(([, endpoint]) =>
+      input.transport === undefined ? false : endpoint.kind === input.transport,
+    ) ?? candidates[0];
+  return selected === undefined ? undefined : { key: selected[0], endpoint: selected[1] };
 }
 
 // A paired token goes to a plain HTTP address outside the tailnet only when
@@ -442,7 +906,9 @@ function tokenAllowsPlainHttp(
   routes: ReadonlyArray<ConnectionRoute>,
   credentialId: string,
 ): boolean {
-  const credentialRoute = routes.find((route) => connectionRouteId(route.target) === credentialId);
+  const credentialRoute =
+    routes.find((route) => !isLearned(route) && credentialIdForRoute(route) === credentialId) ??
+    routes.find((route) => credentialIdForRoute(route) === credentialId);
   return (
     credentialRoute !== undefined &&
     routeHttpBaseUrl(credentialRoute)?.startsWith("http:") === true &&
@@ -468,10 +934,8 @@ export function sendsTokenInClear(
   if ((tailscale ?? profile.network === "tailscale") || !profile.httpBaseUrl.startsWith("http:")) {
     return false;
   }
-  const credentialId = credentialConnectionId(connectionRouteId(route.target));
-  return (
-    credentialId !== connectionRouteId(route.target) && !tokenAllowsPlainHttp(routes, credentialId)
-  );
+  if (!isLearned(route)) return false;
+  return !tokenAllowsPlainHttp(routes, credentialIdForRoute(route));
 }
 
 /** Routes a connect may use: none sends a paired token over plain HTTP it wasn't paired over. */
@@ -482,26 +946,108 @@ export function usableRoutes(entry: ConnectionCatalogEntry): ReadonlyArray<Conne
 
 export interface ReportedEndpoint {
   readonly httpBaseUrl: string;
-  readonly kind?: string;
+  readonly kind?: ServerDirectEndpointKind;
+  readonly hostKeyFingerprint?: string;
+  readonly tlsTrust?: DirectTlsTrust;
+  readonly service?: DirectServiceRoute;
 }
 
-function withNetwork(route: ConnectionRoute, tailscale: boolean): ConnectionRoute {
+function isTransportKind(
+  kind: string | undefined,
+): kind is NonNullable<BearerConnectionProfile["transport"]> {
+  return (
+    kind === "lan" || kind === "usb" || kind === "awdl" || kind === "tailnet" || kind === "remote"
+  );
+}
+
+function withRouteMetadata(
+  route: ConnectionRoute,
+  metadata: {
+    readonly tailscale?: boolean;
+    readonly hostKeyFingerprint?: string;
+    readonly transport?: string | undefined;
+    readonly tlsTrust?: DirectTlsTrust;
+    readonly service?: DirectServiceRoute;
+  },
+): ConnectionRoute {
   const profile = Option.getOrNull(route.profile);
   if (profile?._tag !== "BearerConnectionProfile") return route;
-  if ((profile.network === "tailscale") === tailscale) return route;
+  const {
+    network: _previousNetwork,
+    transport: _previousTransport,
+    hostKeyFingerprint: _previousHostKeyFingerprint,
+    tlsTrust: _previousTlsTrust,
+    serviceName: previousServiceName,
+    serviceType: previousServiceType,
+    serviceDomain: previousServiceDomain,
+    serviceInterface: previousServiceInterface,
+    connectAddress: previousConnectAddress,
+    ...base
+  } = profile;
+  const tailscale =
+    metadata.tailscale === undefined ? profile.network === "tailscale" : metadata.tailscale;
+  const hostKeyFingerprint =
+    profile.hostKeyFingerprint ??
+    (profile.learned === true ? metadata.hostKeyFingerprint : undefined);
+  const transport = isTransportKind(metadata.transport) ? metadata.transport : profile.transport;
+  const tlsTrust = metadata.tlsTrust ?? profile.tlsTrust;
+  const service = normalizeDirectService(metadata.service) ?? {
+    ...(previousServiceName === undefined ? {} : { serviceName: previousServiceName }),
+    ...(previousServiceType === undefined ? {} : { serviceType: previousServiceType }),
+    ...(previousServiceDomain === undefined ? {} : { serviceDomain: previousServiceDomain }),
+    ...(previousServiceInterface === undefined
+      ? {}
+      : { serviceInterface: previousServiceInterface }),
+    ...(previousConnectAddress === undefined ? {} : { connectAddress: previousConnectAddress }),
+  };
+  const normalizedService =
+    service.serviceName === undefined &&
+    service.serviceType === undefined &&
+    service.serviceDomain === undefined &&
+    service.serviceInterface === undefined &&
+    service.connectAddress === undefined
+      ? undefined
+      : service;
+  const origin = hostKeyFingerprint === undefined ? null : parseRouteOrigin(route);
+  const connectionId =
+    profile.learned === true && origin !== null && hostKeyFingerprint !== undefined
+      ? learnedConnectionId(
+          profile.environmentId,
+          origin,
+          profile.authorization === "t3-connect"
+            ? undefined
+            : hostCredentialConnectionId(profile.environmentId, hostKeyFingerprint),
+          normalizedService,
+        )
+      : profile.connectionId;
   return {
-    target: route.target,
+    target:
+      route.target._tag === "BearerConnectionTarget" && route.target.connectionId !== connectionId
+        ? new BearerConnectionTarget({ ...route.target, connectionId })
+        : route.target,
     profile: Option.some(
       new BearerConnectionProfile({
-        connectionId: profile.connectionId,
-        environmentId: profile.environmentId,
-        label: profile.label,
-        httpBaseUrl: profile.httpBaseUrl,
-        wsBaseUrl: profile.wsBaseUrl,
-        ...(profile.learned === undefined ? {} : { learned: profile.learned }),
-        ...(profile.authorization === undefined ? {} : { authorization: profile.authorization }),
+        ...base,
+        connectionId,
         ...(tailscale ? { network: "tailscale" as const } : {}),
-        ...(profile.pairedOver === undefined ? {} : { pairedOver: profile.pairedOver }),
+        ...(hostKeyFingerprint === undefined ? {} : { hostKeyFingerprint }),
+        ...(tlsTrust === undefined ? {} : { tlsTrust }),
+        ...(transport === undefined ? {} : { transport }),
+        ...(normalizedService?.serviceName === undefined
+          ? {}
+          : { serviceName: normalizedService.serviceName }),
+        ...(normalizedService?.serviceType === undefined
+          ? {}
+          : { serviceType: normalizedService.serviceType }),
+        ...(normalizedService?.serviceDomain === undefined
+          ? {}
+          : { serviceDomain: normalizedService.serviceDomain }),
+        ...(normalizedService?.serviceInterface === undefined
+          ? {}
+          : { serviceInterface: normalizedService.serviceInterface }),
+        ...(normalizedService?.connectAddress === undefined
+          ? {}
+          : { connectAddress: normalizedService.connectAddress }),
       }),
     ),
   };
@@ -511,22 +1057,36 @@ function learnedConnectionId(
   environmentId: string,
   origin: string,
   sharedCredential: string | undefined,
+  service?: DirectServiceRoute,
 ): string {
-  return sharedCredential === undefined
-    ? `learned:${environmentId}:${origin}`
-    : `learned:${environmentId}:${origin}@${sharedCredential}`;
+  const serviceKey = directServiceKey(service);
+  const route = `learned:${environmentId}:${origin}${
+    serviceKey === null ? "" : `#svc=${encodeURIComponent(serviceKey)}`
+  }`;
+  return sharedCredential === undefined ? route : `${route}@${sharedCredential}`;
 }
 
 export function credentialConnectionId(connectionId: string): string {
-  const at = connectionId.indexOf("@");
-  return connectionId.startsWith("learned:") && at !== -1
-    ? connectionId.slice(at + 1)
-    : connectionId;
+  const at = connectionId.lastIndexOf("@");
+  if (at === -1) return connectionId;
+  const suffix = connectionId.slice(at + 1);
+  if (connectionId.startsWith("learned:")) return suffix;
+  return connectionId.startsWith("bearer:") && suffix.startsWith("host:") ? suffix : connectionId;
 }
 
 export function isLearned(route: ConnectionRoute): boolean {
   const profile = Option.getOrNull(route.profile);
   return profile?._tag === "BearerConnectionProfile" && profile.learned === true;
+}
+
+export function rememberRouteTlsTrust(
+  routes: ReadonlyArray<ConnectionRoute>,
+  routeId: string,
+  tlsTrust: DirectTlsTrust,
+): ReadonlyArray<ConnectionRoute> {
+  return routes.map((route) =>
+    connectionRouteId(route.target) === routeId ? withRouteMetadata(route, { tlsTrust }) : route,
+  );
 }
 
 export function isRelayLearnedRoute(route: ConnectionRoute): boolean {
@@ -578,13 +1138,16 @@ export function routesAfterRemoving(
 ): ReadonlyArray<ConnectionRoute> {
   const removed = routes.find((route) => connectionRouteId(route.target) === removedId);
   if (removed === undefined) return routes;
-  return routes.filter((route) => {
-    if (route === removed) return false;
+  const remaining = routes.filter((route) => route !== removed);
+  const retainedCredentials = new Set(
+    remaining.filter((route) => !isLearned(route)).map((route) => credentialIdForRoute(route)),
+  );
+  return remaining.filter((route) => {
     if (!isLearned(route)) return true;
     if (isRelayLearnedRoute(route)) {
       return removed.target._tag !== "RelayConnectionTarget";
     }
-    return credentialConnectionId(connectionRouteId(route.target)) !== removedId;
+    return retainedCredentials.has(credentialIdForRoute(route));
   });
 }
 

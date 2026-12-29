@@ -55,6 +55,7 @@ const makeCookieRequest = (
       [cookieName]: sessionToken,
     },
     headers: {},
+    source: { remoteAddress: "127.0.0.1" },
   }) as unknown as Parameters<
     EnvironmentAuth.EnvironmentAuth["Service"]["authenticateHttpRequest"]
   >[0];
@@ -67,6 +68,7 @@ const makeBearerRequest = (
     headers: {
       authorization: `Bearer ${token}`,
     },
+    source: { remoteAddress: "127.0.0.1" },
   }) as unknown as Parameters<
     EnvironmentAuth.EnvironmentAuth["Service"]["authenticateHttpRequest"]
   >[0];
@@ -693,6 +695,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         const browser = yield* serverAuth.createBrowserSession(
           "desktop-bootstrap-token",
           requestMetadata,
+          undefined,
+          { allowDesktopBootstrap: true },
         );
         const browserSession = yield* serverAuth.authenticateHttpRequest(
           makeCookieRequest(sessions.cookieName, browser.sessionToken),
@@ -786,6 +790,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
           const administrativeExchange = yield* serverAuth.createBrowserSession(
             "desktop-bootstrap-token",
             requestMetadata,
+            undefined,
+            { allowDesktopBootstrap: true },
           );
           const administrativeSession = yield* serverAuth.authenticateHttpRequest(
             makeCookieRequest(sessions.cookieName, administrativeExchange.sessionToken),
@@ -1032,6 +1038,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
               url: `/ws?orchestrationProtocol=2&wsTicket=${ticket}${proof ? `&dpop=${proof}` : ""}`,
               cookies: {},
               headers: { host },
+              source: { remoteAddress: "127.0.0.1" },
             } as never,
             use,
           );
@@ -1105,6 +1112,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
               iat,
             }),
           },
+          source: { remoteAddress: "127.0.0.1" },
         } as never;
         expect((yield* serverAuth.authenticateHttpRequest(request)).sessionId).toBeTypeOf("string");
       }).pipe(
@@ -1135,6 +1143,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
           })}`,
           cookies: {},
           headers: { host: "192.168.1.50:3773" },
+          source: { remoteAddress: "127.0.0.1" },
         } as never;
 
         yield* serverAuth.authenticateWebSocketUpgrade(request, "rpc");
@@ -1145,6 +1154,87 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         if (replayed._tag === "ServerAuthInvalidCredentialError") {
           expect(replayed.dpopFailureReason).toBe("replay");
         }
+      }).pipe(
+        Effect.provide(layerEnvironmentAuth({ desktopBootstrapToken: "desktop-bootstrap-token" })),
+      ),
+    );
+
+    it.effect("refuses remote desktop bootstrap exchanges without spending the credential", () =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+
+        const browser = yield* Effect.flip(
+          serverAuth.createBrowserSession("desktop-bootstrap-token", requestMetadata, undefined, {
+            allowDesktopBootstrap: false,
+          }),
+        );
+        expect(browser._tag).toBe("ServerAuthInvalidCredentialError");
+
+        const exchange = yield* Effect.flip(
+          serverAuth.exchangeBootstrapCredentialForAccessToken(
+            "desktop-bootstrap-token",
+            ["orchestration:read"],
+            requestMetadata,
+            { allowDesktopBootstrap: false },
+          ),
+        );
+        expect(exchange._tag).toBe("ServerAuthInvalidCredentialError");
+
+        const allowed = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
+          "desktop-bootstrap-token",
+          ["orchestration:read"],
+          requestMetadata,
+          { allowDesktopBootstrap: true },
+        );
+        expect(allowed.scope).toBe("orchestration:read");
+      }).pipe(
+        Effect.provide(layerEnvironmentAuth({ desktopBootstrapToken: "desktop-bootstrap-token" })),
+      ),
+    );
+
+    it.effect("rejects desktop bootstrap HTTP and WebSocket sessions from non-loopback peers", () =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const sessions = yield* SessionStore.SessionStore;
+        const exchanged = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
+          "desktop-bootstrap-token",
+          ["orchestration:read"],
+          requestMetadata,
+          { allowDesktopBootstrap: true },
+        );
+        const session = yield* sessions.verify(exchanged.access_token);
+        const rpc = yield* serverAuth.issueWebSocketTicket(session, { use: "rpc" });
+        const remoteSource = { remoteAddress: "192.168.1.50" };
+        const spoofedLoopback = {
+          "x-forwarded-for": "127.0.0.1",
+          forwarded: "for=127.0.0.1",
+        };
+
+        const http = yield* Effect.flip(
+          serverAuth.authenticateHttpRequest({
+            cookies: {},
+            headers: {
+              authorization: `Bearer ${exchanged.access_token}`,
+              ...spoofedLoopback,
+            },
+            source: remoteSource,
+          } as never),
+        );
+        expect(http._tag).toBe("ServerAuthInvalidCredentialError");
+
+        const socket = yield* Effect.flip(
+          serverAuth.authenticateWebSocketUpgrade(
+            {
+              method: "GET",
+              url: `/ws?wsTicket=${Redacted.value(rpc.ticket)}`,
+              cookies: {},
+              headers: { host: "192.168.1.50:3773", ...spoofedLoopback },
+              source: remoteSource,
+            } as never,
+            "rpc",
+          ),
+        );
+        expect(socket._tag).toBe("ServerAuthInvalidCredentialError");
       }).pipe(
         Effect.provide(layerEnvironmentAuth({ desktopBootstrapToken: "desktop-bootstrap-token" })),
       ),

@@ -43,6 +43,7 @@ import * as DesktopConfig from "../app/DesktopConfig.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopPrimaryPaste from "../app/DesktopPrimaryPaste.ts";
 import * as DesktopState from "../app/DesktopState.ts";
+import * as DirectTransportBridge from "../direct/DirectTransportBridge.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopClientSettings from "../settings/DesktopClientSettings.ts";
 import * as ElectronApp from "../electron/ElectronApp.ts";
@@ -398,6 +399,20 @@ function layerTest(input: {
             Effect.sync(() => {
               input.previewZoomReapplies?.push(input.window.webContents.getZoomLevel());
             }),
+        }),
+        Layer.succeed(DirectTransportBridge.DirectTransportBridge, {
+          sendHttp: () => Promise.reject(new Error("unexpected direct HTTP request")),
+          openWebSocket: () => {
+            throw new Error("unexpected direct WebSocket request");
+          },
+          sendWebSocket: () => {
+            throw new Error("unexpected direct WebSocket request");
+          },
+          closeWebSocket: () => {
+            throw new Error("unexpected direct WebSocket request");
+          },
+          clearOwner: () => {},
+          dispose: () => {},
         }),
       ),
     ),

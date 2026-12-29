@@ -22,6 +22,7 @@ import {
   ServerSettings,
   ServerSettingsError,
   globalIdleCompaction,
+  normalizeRemoteAccessAddress,
   withIdleCompaction,
   type ServerSettingsPatch,
 } from "@t3tools/contracts/settings";
@@ -164,6 +165,17 @@ const normalizeServerSettings = (
 ): Effect.Effect<ServerSettings, ServerSettingsError> =>
   encodeServerSettings(settings).pipe(
     Effect.flatMap(decodeServerSettings),
+    Effect.map((next) => ({
+      ...next,
+      remoteAccessAddresses: [
+        ...new Set(
+          next.remoteAccessAddresses.flatMap((address) => {
+            const normalized = normalizeRemoteAccessAddress(address);
+            return normalized === null ? [] : [normalized];
+          }),
+        ),
+      ],
+    })),
     Effect.map(normalizeProviderInstances),
     Effect.map((next) => withIdleCompaction(next, globalIdleCompaction(next))),
     Effect.map((next) => ({ ...next, ...deriveLegacyProjectOverrides(next) })),

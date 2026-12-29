@@ -295,6 +295,10 @@ export class PairingGrantStore extends Context.Service<
     >;
     readonly streamChanges: Stream.Stream<BootstrapCredentialChange>;
     readonly revoke: (id: string) => Effect.Effect<boolean, BootstrapCredentialInternalError>;
+    /** Checks a credential without spending it; used to reject remote desktop bootstrap attempts. */
+    readonly isDesktopBootstrapCredential: (
+      credential: string,
+    ) => Effect.Effect<boolean, BootstrapCredentialInternalError>;
     readonly consume: (
       credential: string,
       input?: {
@@ -410,6 +414,16 @@ const make = Effect.gen(function* () {
       : isValidDesktopBootstrapToken(desktopBootstrapSecret, credential, nowMs).pipe(
           Effect.provideService(Mac.Mac, mac),
         );
+
+  const isDesktopBootstrapCredential: PairingGrantStore["Service"]["isDesktopBootstrapCredential"] =
+    Effect.fn("PairingGrantStore.isDesktopBootstrapCredential")(function* (credential) {
+      const now = yield* DateTime.now;
+      if (yield* consumeRotatingDesktopToken(credential, now.epochMilliseconds)) {
+        return true;
+      }
+      const seeded = yield* Ref.get(seededGrantsRef);
+      return seeded.get(credential)?.subject === "desktop-bootstrap";
+    });
 
   if (config.desktopBootstrapToken && desktopBootstrapSecret === undefined) {
     const now = yield* DateTime.now;
@@ -859,6 +873,7 @@ const make = Effect.gen(function* () {
       return Stream.fromPubSub(changesPubSub);
     },
     revoke,
+    isDesktopBootstrapCredential,
     consume,
   });
 });

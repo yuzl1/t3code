@@ -2,9 +2,14 @@ import {
   ConnectionBlockedError,
   ConnectionTransientError,
   Connectivity,
+  DirectDiscoverySource,
   Wakeups,
 } from "@t3tools/client-runtime/connection";
-import { ClientCapabilities, PlatformConnectionSource } from "@t3tools/client-runtime/platform";
+import {
+  ClientCapabilities,
+  DirectTransport,
+  PlatformConnectionSource,
+} from "@t3tools/client-runtime/platform";
 import { managedRelayAccountChanges, managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -16,7 +21,13 @@ import * as Stream from "effect/Stream";
 import { msg } from "gt-i18n";
 import { Platform } from "nitro-ui-core";
 
-import type { NetworkPath } from "app-t3platform";
+import {
+  T3WebSocket,
+  type DirectHttpRequest,
+  type DirectHttpResponse,
+  type NetworkPath,
+  type ScannedDirectEnvironment,
+} from "app-t3platform";
 
 import { m as mNow } from "../i18n/messages.ts";
 import {
@@ -26,6 +37,7 @@ import {
   onAppStateChange,
   onNetworkPathChange,
 } from "../platform/deviceSignals.ts";
+import { t3Platform } from "../platform/native.ts";
 import { appAtomRegistry } from "../state/registry.ts";
 import { resolveNitroApplicationActiveWakeup } from "./appStateWakeups.ts";
 import * as EnvironmentCache from "./cache.ts";
@@ -213,11 +225,147 @@ const layerPlatformConnectionSource = Layer.succeed(
   PlatformConnectionSource.PlatformConnectionSource.of({ registrations: Stream.empty }),
 );
 
+const parseTxtJson = (raw: string): Readonly<Record<string, string>> => {
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (typeof value !== "object" || value === null || Array.isArray(value)) return {};
+    return Object.fromEntries(
+      Object.entries(value).filter(
+        (entry): entry is [string, string] => typeof entry[1] === "string",
+      ),
+    );
+  } catch {
+    return {};
+  }
+};
+
+const scannedService = (service: ScannedDirectEnvironment) => ({
+  name: service.name,
+  serviceType: service.serviceType,
+  ...(service.serviceDomain.length > 0 ? { serviceDomain: service.serviceDomain } : {}),
+  ...(service.serviceInterface.length > 0 ? { serviceInterface: service.serviceInterface } : {}),
+  ...(service.connectAddress.length > 0 ? { connectAddress: service.connectAddress } : {}),
+  host: service.host,
+  port: service.port,
+  txt: parseTxtJson(service.txtJson),
+  transport: service.transport,
+});
+
+const layerDirectDiscoverySource = Layer.succeed(
+  DirectDiscoverySource.DirectDiscoverySource,
+  DirectDiscoverySource.DirectDiscoverySource.of({
+    scan: Effect.promise(() => t3Platform().scanDirectEnvironments()).pipe(
+      Effect.map((services) => services.map(scannedService)),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Native direct environment discovery failed.", { cause }).pipe(
+          Effect.as([]),
+        ),
+      ),
+    ),
+    changes: Stream.callback<void>((queue) =>
+      Effect.acquireRelease(
+        Effect.sync(() => {
+          const stopNetwork = onNetworkPathChange(() => Queue.offerUnsafe(queue, undefined));
+          const stopAppState = onAppStateChange((state) => {
+            if (state === "active") Queue.offerUnsafe(queue, undefined);
+          });
+          return () => {
+            stopNetwork();
+            stopAppState();
+          };
+        }),
+        (stop) => Effect.sync(stop),
+      ).pipe(Effect.asVoid),
+    ),
+  }),
+);
+
+const directRequest = (request: DirectTransport.NativeDirectHttpRequest) => {
+  const target = request.target;
+  const service = target.service;
+  const value: DirectHttpRequest = {
+    url: request.url,
+    method: request.method,
+    headersJson: JSON.stringify(request.headers),
+    hostKeyFingerprint: target.hostKeyFingerprint ?? "",
+    tlsTrust: target.tlsTrust ?? "",
+    transport: target.transport ?? "",
+    serviceName: service?.serviceName ?? "",
+    serviceType: service?.serviceType ?? "",
+    serviceDomain: service?.serviceDomain ?? "",
+    serviceInterface: service?.serviceInterface ?? "",
+    connectAddress: service?.connectAddress ?? "",
+  };
+  return { value, body: request.body };
+};
+
+const nativeDirectResponse = (response: DirectHttpResponse) => ({
+  status: response.status,
+  statusText: response.statusText,
+  headers: parseTxtJson(response.headersJson),
+  body: response.body,
+  url: response.url,
+});
+
+const sendDirectHttp = async (request: DirectTransport.NativeDirectHttpRequest) => {
+  const { value, body } = directRequest(request);
+  return nativeDirectResponse(await t3Platform().sendDirectHttp(value, body));
+};
+
+const directTransportHttpClientFor = Effect.fn("DirectTransport.DirectTransport.httpClientFor")(
+  function* (
+    target: DirectTransport.DirectTransportTarget,
+    standard: DirectTransport.StandardHttpClient,
+  ) {
+    return DirectTransport.needsRouteAwareDirectTransport(target)
+      ? yield* DirectTransport.makeNativeDirectHttpClient(sendDirectHttp, target)
+      : standard;
+  },
+);
+
+const directTransportWebSocketConstructorFor = Effect.fn(
+  "DirectTransport.DirectTransport.webSocketConstructorFor",
+)(
+  (
+    target: DirectTransport.DirectTransportTarget,
+    standard: DirectTransport.StandardWebSocketConstructor,
+  ) =>
+    Effect.succeed(
+      DirectTransport.needsRouteAwareDirectTransport(target)
+        ? DirectTransport.makeNativeDirectWebSocketConstructor((url, headers, routeTarget) => {
+            const socket = new T3WebSocket(
+              url,
+              { ...headers },
+              DirectTransport.directTransportTargetJson(routeTarget),
+            );
+            return {
+              send: (data) => socket.send(data),
+              close: () => socket.close(),
+              setOnOpened: (listener) => socket.setOnOpened(listener),
+              setOnMessage: (listener) => socket.setOnMessage(listener),
+              setOnError: (listener) => socket.setOnError(listener),
+              setOnClosed: (listener) => socket.setOnClosed(listener),
+            };
+          }, target)
+        : standard,
+    ),
+);
+
+const layerDirectTransport = Layer.succeed(
+  DirectTransport.DirectTransport,
+  DirectTransport.DirectTransport.of({
+    httpClientFor: directTransportHttpClientFor,
+    webSocketConstructorFor: directTransportWebSocketConstructorFor,
+  }),
+);
+
 export const layer = Layer.mergeAll(
   layerConnectivity,
   layerWakeups,
   layerCapabilities,
   layerPlatformConnectionSource,
+  layerDirectDiscoverySource,
+  layerDirectTransport,
   EnvironmentCache.layer,
   EnvironmentCache.queryStoreLayer,
   EnvironmentOwnedData.layer,

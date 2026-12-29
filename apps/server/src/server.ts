@@ -204,6 +204,10 @@ import * as EventLoopMonitor from "./observability/EventLoopMonitor.ts";
 import * as HealthTelemetry from "./telemetry/HealthTelemetry.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as DirectEndpoints from "./environment/DirectEndpoints.ts";
+import * as DirectBonjour from "./environment/DirectBonjour.ts";
+import * as DirectTlsListener from "./environment/DirectTlsListener.ts";
+import * as DirectTransportIdentity from "./environment/DirectTransportIdentity.ts";
+import * as DirectTransportStatus from "./environment/DirectTransportStatus.ts";
 import * as PrivateNetworkListener from "./environment/PrivateNetworkListener.ts";
 import * as RemoteOpenTargets from "./environment/RemoteOpenTargets.ts";
 import * as AuthHttp from "./auth/http.ts";
@@ -335,6 +339,11 @@ const layerServerSettings = ServerSettings.layer.pipe(
   Layer.provideMerge(SqlitePersistence.layerConfig),
 );
 
+const layerDirectTransportIdentity = DirectTransportIdentity.layer.pipe(
+  Layer.provide(ServerSecretStore.layer),
+);
+const layerDirectTransportStatus = DirectTransportStatus.layer;
+
 const layerNativeTelemetry = NativeTelemetryClient.layer.pipe(
   Layer.provide(ResourceMonitorBinary.layer),
 );
@@ -420,62 +429,75 @@ const layerFileSystem = WatchWorker.layer.pipe(
   Layer.provide(NodeServices.layer),
 );
 
-const layerHttpServer = Layer.unwrap(
-  Effect.gen(function* () {
-    const config = yield* ServerConfig.ServerConfig;
-    const migrationProgress = yield* DatabaseMigrationProgress.DatabaseMigrationProgress;
-    // Before binding: a host the policy does not allow must never listen, not even briefly.
-    const policy = yield* ManagedPolicy.ManagedPolicy;
-    const bindHost = yield* ManagedLimits.checkServerReachability(policy, {
-      authPolicy: EnvironmentAuthPolicy.resolveServerAuthPolicy(config),
-      host: config.host,
-      tailscaleServeEnabled: config.tailscaleServeEnabled,
-      privateNetworkOnly: config.privateNetworkOnly,
-    });
-    yield* ManagedLimits.closeTailscaleServeTo(policy, { host: bindHost, port: config.port });
-    const runSync = Effect.runSyncWith(yield* Effect.context<never>());
-    let httpServer: NodeHttp.Server | undefined;
-    const layerListen = NodeHttpServer.layer(
-      () => {
-        const server = rejectRequestsUntilServing(
-          exemptLongUploadsFromRequestTimeout(
-            keepIdleConnections(guardHttpResponseWriteErrors(NodeHttp.createServer())),
-          ),
-          () => Ref.getUnsafe(migrationProgress.current),
-        );
-        if (config.privateNetworkOnly) {
-          runSync(closeNonPrivateNetworkConnections(server));
-        }
-        httpServer = server;
-        return server;
-      },
-      {
-        host: bindHost,
-        port: config.port,
-        gracefulShutdownTimeout: HTTP_PREEMPTIVE_SHUTDOWN_GRACE_MS,
-        // Context takeover stays enabled (ws default) so the compression
-        // window is shared across frames — that also makes small frames cheap
-        // to compress, so no size threshold is set (ws only honors
-        // `threshold` when context takeover is disabled).
-        websocket: { perMessageDeflate: true },
-      },
-    );
-    const layerServe = needsLoopbackClaim(yield* HostProcess.Platform, bindHost)
-      ? Layer.effectDiscard(Effect.suspend(() => claimLoopback(httpServer!))).pipe(
-          Layer.provideMerge(layerListen),
-        )
-      : layerListen;
-    return PrivateNetworkListener.layer(() => httpServer!).pipe(
-      Layer.provideMerge(layerServe),
-      Layer.merge(SpawnWorker.layerServer),
-      Layer.merge(layerFileSystem),
-    );
-  }),
-).pipe(
-  Layer.provide(ManagedPolicy.layer),
-  // NodeHttpServer.layer also outputs NodeServices, whose spawner would shadow the wrapped one.
-  (layer) => ProcessLauncher.layerServer.pipe(Layer.provideMerge(layer)),
-);
+const makeLayerHttpServer = (
+  routesReady: Deferred.Deferred<void>,
+  directTlsReady: Deferred.Deferred<void>,
+) =>
+  Layer.unwrap(
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const migrationProgress = yield* DatabaseMigrationProgress.DatabaseMigrationProgress;
+      // Before binding: a host the policy does not allow must never listen, not even briefly.
+      const policy = yield* ManagedPolicy.ManagedPolicy;
+      const bindHost = yield* ManagedLimits.checkServerReachability(policy, {
+        authPolicy: EnvironmentAuthPolicy.resolveServerAuthPolicy(config),
+        host: config.host,
+        tailscaleServeEnabled: config.tailscaleServeEnabled,
+        privateNetworkOnly: config.privateNetworkOnly,
+      });
+      yield* ManagedLimits.closeTailscaleServeTo(policy, { host: bindHost, port: config.port });
+      const runSync = Effect.runSyncWith(yield* Effect.context<never>());
+      let httpServer: NodeHttp.Server | undefined;
+      const layerListen = NodeHttpServer.layer(
+        () => {
+          const server = rejectRequestsUntilServing(
+            exemptLongUploadsFromRequestTimeout(
+              keepIdleConnections(guardHttpResponseWriteErrors(NodeHttp.createServer())),
+            ),
+            () => Ref.getUnsafe(migrationProgress.current),
+          );
+          if (config.privateNetworkOnly) {
+            runSync(closeNonPrivateNetworkConnections(server));
+          }
+          httpServer = server;
+          return server;
+        },
+        {
+          host: bindHost,
+          port: config.port,
+          gracefulShutdownTimeout: HTTP_PREEMPTIVE_SHUTDOWN_GRACE_MS,
+          // Context takeover stays enabled (ws default) so the compression
+          // window is shared across frames — that also makes small frames cheap
+          // to compress, so no size threshold is set (ws only honors
+          // `threshold` when context takeover is disabled).
+          websocket: { perMessageDeflate: true },
+        },
+      );
+      const layerServe = needsLoopbackClaim(yield* HostProcess.Platform, bindHost)
+        ? Layer.effectDiscard(Effect.suspend(() => claimLoopback(httpServer!))).pipe(
+            Layer.provideMerge(layerListen),
+          )
+        : layerListen;
+      return Layer.merge(
+        PrivateNetworkListener.layer(() => httpServer!),
+        DirectTlsListener.layer({
+          server: () => httpServer!,
+          routesReady: Deferred.await(routesReady),
+          readySignal: directTlsReady,
+        }),
+      ).pipe(
+        Layer.provide(layerDirectTransportIdentity),
+        Layer.provide(ServerSecretStore.layer),
+        Layer.provideMerge(layerServe),
+        Layer.merge(SpawnWorker.layerServer),
+        Layer.merge(layerFileSystem),
+      );
+    }),
+  ).pipe(
+    Layer.provide(ManagedPolicy.layer),
+    // NodeHttpServer.layer also outputs NodeServices, whose spawner would shadow the wrapped one.
+    (layer) => ProcessLauncher.layerServer.pipe(Layer.provideMerge(layer)),
+  );
 
 const layerPlatformServices = DocumentText.layer.pipe(
   Layer.provideMerge(ProcessLauncher.layerServer),
@@ -650,6 +672,7 @@ const layerProjectFaviconResolver = ProjectFaviconResolver.layer.pipe(
 );
 
 const layerServerEnvironment = ServerEnvironment.layer.pipe(
+  Layer.provide(layerDirectTransportIdentity),
   Layer.provide(ServerSecretStore.layer),
   Layer.provide(layerServerSettings),
 );
@@ -657,6 +680,7 @@ const layerServerEnvironment = ServerEnvironment.layer.pipe(
 const layerAuth = EnvironmentAuth.layer.pipe(
   Layer.provideMerge(layerPersistence),
   Layer.provide(layerServerEnvironment),
+  Layer.provide(layerDirectTransportIdentity),
   Layer.provide(ServerSecretStore.layer),
 );
 
@@ -972,6 +996,7 @@ const layerRuntimeCoreDependencies = layerRuntimeCoreDependenciesBase.pipe(
   Layer.provideMerge(Layer.mergeAll(NativeAppIconResolver.layer, layerProjectFaviconResolver)),
   Layer.provideMerge(layerRepositoryIdentityResolver),
   Layer.provideMerge(CodexManagedTokenBroker.layer),
+  Layer.provideMerge(layerDirectTransportIdentity),
   Layer.provideMerge(layerServerEnvironment),
   Layer.provideMerge(layerAuth),
   Layer.provideMerge(
@@ -1021,6 +1046,12 @@ const layerRuntimeDependencies = layerRuntimeCoreDependencies.pipe(
     DirectEndpoints.layer.pipe(
       Layer.provide(layerServerEnvironment),
       Layer.provide(layerCloudManagedEndpointRuntime.pipe(Layer.provide(ManagedPolicy.layer))),
+    ),
+  ),
+  Layer.provideMerge(
+    DirectBonjour.layer.pipe(
+      Layer.provide(layerServerEnvironment),
+      Layer.provide(layerServerSettings),
     ),
   ),
   Layer.provideMerge(ServerLifecycleEvents.layer),
@@ -1184,6 +1215,7 @@ export const layerApplication = Layer.unwrap(
     const tailscaleServePublished = yield* Deferred.make<boolean>();
     const cloudLinkParked = yield* Deferred.make<void>();
     const routesReady = yield* Deferred.make<void>();
+    const directTlsReady = yield* Deferred.make<void>();
     const layerLauncher = ServiceLauncherClient.layer;
 
     const layerHttpListening = Layer.effectDiscard(
@@ -1500,6 +1532,7 @@ export const layerApplication = Layer.unwrap(
           Deferred.await(runtimeStateParked),
           Deferred.await(cloudLinkParked),
           Deferred.await(routesReady),
+          Deferred.await(directTlsReady),
           ...(config.tailscaleServeEnabled ? [Deferred.await(tailscaleParked)] : []),
         ],
         { concurrency: "unbounded" },
@@ -1548,7 +1581,10 @@ export const layerApplication = Layer.unwrap(
         ),
       ),
       Layer.provideMerge(
-        Layer.merge(layerHttpServer, ServiceLauncherClient.layerReportTrialMigrations),
+        Layer.merge(
+          makeLayerHttpServer(routesReady, directTlsReady),
+          ServiceLauncherClient.layerReportTrialMigrations,
+        ),
       ),
       Layer.provide(DatabaseMigrationProgress.layer),
       Layer.provide(layerApplicationObservability),
@@ -1557,6 +1593,7 @@ export const layerApplication = Layer.unwrap(
       Layer.provideMerge(AgentScopeLive.layer),
       Layer.provideMerge(layerPlatformServices),
       Layer.provideMerge(FeatureFlags.layer),
+      Layer.provide(layerDirectTransportStatus),
     );
   }),
 );

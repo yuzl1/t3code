@@ -57,6 +57,34 @@ const BEARER_PROFILE = new BearerConnectionProfile({
 const BEARER_CREDENTIAL = new BearerConnectionCredential({
   token: "bearer-token",
 });
+const HOST_KEY = "a".repeat(64);
+const PINNED_LAN_PROFILE = new BearerConnectionProfile({
+  connectionId: "pinned-lan",
+  environmentId: ENVIRONMENT_ID,
+  label: BEARER_TARGET.label,
+  httpBaseUrl: "https://192.168.1.10:7455/",
+  wsBaseUrl: "wss://192.168.1.10:7455/",
+  hostKeyFingerprint: HOST_KEY,
+  transport: "lan",
+});
+const PINNED_USB_PROFILE = new BearerConnectionProfile({
+  ...PINNED_LAN_PROFILE,
+  connectionId: "pinned-usb",
+  httpBaseUrl: "https://192.168.35.2:7455/",
+  wsBaseUrl: "wss://192.168.35.2:7455/",
+  transport: "usb",
+});
+const PINNED_LAN_TARGET = new BearerConnectionTarget({
+  environmentId: ENVIRONMENT_ID,
+  label: BEARER_TARGET.label,
+  connectionId: PINNED_LAN_PROFILE.connectionId,
+});
+const PINNED_USB_TARGET = new BearerConnectionTarget({
+  environmentId: ENVIRONMENT_ID,
+  label: BEARER_TARGET.label,
+  connectionId: PINNED_USB_PROFILE.connectionId,
+});
+const HOST_CREDENTIAL_ID = `host:${ENVIRONMENT_ID}:${HOST_KEY}`;
 const REMOTE_TOKEN = new TokenStore.RemoteDpopAccessToken({
   environmentId: ENVIRONMENT_ID,
   label: "Remote",
@@ -371,6 +399,36 @@ describe("ConnectionCatalogDocument", () => {
     const bearerOnly = setRoutesInCatalog(withRelay, ENVIRONMENT_ID, [BEARER_TARGET]);
     expect(bearerOnly.credentials).toHaveLength(1);
     expect(bearerOnly.remoteDpopTokens).toEqual([]);
+  });
+
+  it("stores one credential per paired host key and keeps it while another route uses it", () => {
+    const registered = registerConnectionInCatalog(
+      EMPTY_CONNECTION_CATALOG_DOCUMENT,
+      new BearerConnectionRegistration({
+        target: PINNED_LAN_TARGET,
+        profile: PINNED_LAN_PROFILE,
+        credential: BEARER_CREDENTIAL,
+      }),
+    );
+    expect(registered.credentials).toEqual([
+      { connectionId: HOST_CREDENTIAL_ID, credential: BEARER_CREDENTIAL },
+    ]);
+
+    const withUsbProfile = {
+      ...registered,
+      profiles: [...registered.profiles, PINNED_USB_PROFILE],
+    };
+    const bothRoutes = setRoutesInCatalog(withUsbProfile, ENVIRONMENT_ID, [
+      PINNED_LAN_TARGET,
+      PINNED_USB_TARGET,
+    ]);
+    expect(bothRoutes.credentials).toEqual(registered.credentials);
+
+    const usbOnly = setRoutesInCatalog(bothRoutes, ENVIRONMENT_ID, [PINNED_USB_TARGET]);
+    expect(usbOnly.profiles).toEqual([PINNED_USB_PROFILE]);
+    expect(usbOnly.credentials).toEqual(registered.credentials);
+
+    expect(removeConnectionFromCatalog(usbOnly, ENVIRONMENT_ID).credentials).toEqual([]);
   });
 
   it("remembers the last connected route and prunes it when removed or cleared", () => {

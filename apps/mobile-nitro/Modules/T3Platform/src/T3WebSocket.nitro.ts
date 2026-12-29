@@ -6,7 +6,12 @@ export * from "#nitro/T3WebSocket";
 @iOS({ language: "swift", implementation: { className: "HybridT3WebSocket" } })
 @Android({ language: "kotlin", implementation: { className: "HybridT3WebSocket" } })
 export declare class T3WebSocket extends HybridObject {
-  public constructor(url: string, headers: Record<string, string>);
+  /**
+   * `targetJson` carries optional TLS pinning and transport selection fields:
+   * `hostKeyFingerprint`, `tlsTrust`, `transport`, `serviceName`, `serviceType`,
+   * `serviceDomain`, `serviceInterface`, and `connectAddress`.
+   */
+  public constructor(url: string, headers: Record<string, string>, targetJson: string);
 
   send(data: string | ArrayBuffer): Promise<void>;
   close(): void;

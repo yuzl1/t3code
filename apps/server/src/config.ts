@@ -28,6 +28,7 @@ export const telemetryChannel: ReleaseChannel =
   typeof __T3CODE_TELEMETRY_CHANNEL__ === "undefined" ? "dev" : __T3CODE_TELEMETRY_CHANNEL__;
 
 export const DEFAULT_PORT = 3773;
+export const DEFAULT_DIRECT_PORT = 7455;
 
 export const RuntimeMode = Schema.Literals(["web", "desktop"]);
 export type RuntimeMode = typeof RuntimeMode.Type;
@@ -87,6 +88,8 @@ export class ServerConfig extends Context.Service<
     readonly otelEnvironment: OtelEnvironment.OtelEnvironment;
     readonly mode: RuntimeMode;
     readonly port: number;
+    /** TLS 1.3 direct port; 0 keeps direct transport disabled in test fixtures. */
+    readonly directPort: number;
     readonly host: string | undefined;
     /** Set when the host was defaulted to a private-network listener for the service. */
     readonly privateNetworkOnly?: boolean | undefined;
@@ -269,6 +272,7 @@ const makeTest = Effect.fn("ServerConfig.makeTest")(function* (
     tailscaleServeEnabled: false,
     tailscaleServePort: 443,
     port: 0,
+    directPort: 0,
     host: undefined,
     desktopBootstrapToken: undefined,
     desktopTelemetryFd: undefined,

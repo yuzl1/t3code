@@ -30,6 +30,7 @@ import { getDesktopOrigin, getDesktopUrl } from "../electron/ElectronProtocol.ts
 import * as ElectronShell from "../electron/ElectronShell.ts";
 import * as ElectronTheme from "../electron/ElectronTheme.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
+import * as DirectTransportBridge from "../direct/DirectTransportBridge.ts";
 import {
   MENU_ACTION_CHANNEL,
   QUIT_SHORTCUT_CHANNEL,
@@ -132,6 +133,7 @@ type DesktopWindowRuntimeServices =
   | ElectronShell.ElectronShell
   | ElectronTheme.ElectronTheme
   | ElectronWindow.ElectronWindow
+  | DirectTransportBridge.DirectTransportBridge
   | DesktopRendererHistory.DesktopRendererHistory
   | PreviewManager.PreviewManager;
 
@@ -535,6 +537,7 @@ export const make = Effect.gen(function* () {
   const electronShell = yield* ElectronShell.ElectronShell;
   const electronTheme = yield* ElectronTheme.ElectronTheme;
   const electronWindow = yield* ElectronWindow.ElectronWindow;
+  const directTransportBridge = yield* DirectTransportBridge.DirectTransportBridge;
   const previewManager = yield* PreviewManager.PreviewManager;
   const previewPasskeys = yield* PreviewPasskeys.PreviewPasskeys;
   const primaryPaste = yield* DesktopPrimaryPaste.DesktopPrimaryPaste;
@@ -1070,6 +1073,11 @@ export const make = Effect.gen(function* () {
     };
     // A committed load replaces the page. A link that `will-navigate` cancels does not.
     window.webContents.on("did-navigate", closeThreadPopouts);
+    const clearDirectConnections = () => directTransportBridge.clearOwner(window.webContents.id);
+    window.webContents.on("did-start-navigation", (_event, _url, isInPlace, isMainFrame) => {
+      if (isMainFrame && !isInPlace) clearDirectConnections();
+    });
+    window.webContents.once("destroyed", clearDirectConnections);
     const altMenuTap =
       environment.platform === "darwin"
         ? undefined
@@ -1318,6 +1326,7 @@ export const make = Effect.gen(function* () {
     );
     window.webContents.on("render-process-gone", (_event, details) => {
       closeThreadPopouts();
+      clearDirectConnections();
       const recoverable =
         details.reason === "crashed" ||
         details.reason === "oom" ||
@@ -1413,6 +1422,7 @@ export const make = Effect.gen(function* () {
 
     window.on("closed", () => {
       closeThreadPopouts();
+      clearDirectConnections();
       if (!backendHasStarted) mainClosedDuringStartup = true;
       clearDevelopmentLoadRetry();
       clearBoundsPersist();

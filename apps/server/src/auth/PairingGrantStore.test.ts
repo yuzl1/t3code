@@ -239,4 +239,57 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("PairingGrantStor
       }
     }).pipe(Effect.scoped, Effect.provide(layerPairingGrantStore())),
   );
+
+  it.effect("identifies rotating desktop bootstrap credentials without consuming them", () =>
+    Effect.gen(function* () {
+      const bootstrapCredentials = yield* PairingGrantStore.PairingGrantStore;
+      const token = yield* bootstrapCredentials.issueOneTimeToken();
+
+      yield* TestClock.adjust(Duration.days(5));
+      const now = 5 * 24 * 60 * 60 * 1000;
+      const rotating = yield* currentDesktopBootstrapToken("desktop-secret", now).pipe(
+        Effect.provide(NodeCrypto.layerMac),
+      );
+
+      expect(yield* bootstrapCredentials.isDesktopBootstrapCredential(rotating)).toBe(true);
+      expect(yield* bootstrapCredentials.isDesktopBootstrapCredential(token.credential)).toBe(
+        false,
+      );
+
+      const derived = yield* bootstrapCredentials.consume(rotating);
+      expect(derived.subject).toBe("desktop-bootstrap");
+    }).pipe(
+      Effect.provide(
+        Layer.merge(
+          layerPairingGrantStore({
+            desktopBootstrapSecret: "desktop-secret",
+          }),
+          TestClock.layer(),
+        ),
+      ),
+    ),
+  );
+
+  it.effect("identifies a seeded desktop bootstrap token without consuming it", () =>
+    Effect.gen(function* () {
+      const bootstrapCredentials = yield* PairingGrantStore.PairingGrantStore;
+      const token = yield* bootstrapCredentials.issueOneTimeToken();
+
+      expect(
+        yield* bootstrapCredentials.isDesktopBootstrapCredential("desktop-bootstrap-token"),
+      ).toBe(true);
+      expect(yield* bootstrapCredentials.isDesktopBootstrapCredential(token.credential)).toBe(
+        false,
+      );
+
+      const seeded = yield* bootstrapCredentials.consume("desktop-bootstrap-token");
+      expect(seeded.subject).toBe("desktop-bootstrap");
+    }).pipe(
+      Effect.provide(
+        layerPairingGrantStore({
+          desktopBootstrapToken: "desktop-bootstrap-token",
+        }),
+      ),
+    ),
+  );
 });

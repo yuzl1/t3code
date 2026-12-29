@@ -1,6 +1,7 @@
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
 import { RelayEnvironmentEndpointFailure } from "@t3tools/contracts/relay";
+import type { DirectTlsTrust, ServerDirectEndpointKind } from "@t3tools/contracts/server";
 import * as Schema from "effect/Schema";
 
 import { MarkedText } from "../errors/translatable.ts";
@@ -151,6 +152,16 @@ export type ConnectionAttemptError = ConnectionTransientError | ConnectionBlocke
 
 export const DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS = 60_000;
 
+/** Bonjour/NSNetService endpoint metadata used to dial the exact advertised service. */
+export interface DirectServiceRoute {
+  readonly serviceName?: string;
+  readonly serviceType?: string;
+  readonly serviceDomain?: string;
+  readonly serviceInterface?: string;
+  /** Address actually dialed; the URL/Host/SNI keeps the advertised `.local` hostname. */
+  readonly connectAddress?: string;
+}
+
 export type PreparedHttpAuthorization =
   | {
       readonly _tag: "Bearer";
@@ -168,6 +179,10 @@ export interface DirectDpopConnection {
   /** The credential store key. */
   readonly connectionId: string;
   readonly httpBaseUrl: string;
+  readonly hostKeyFingerprint?: string;
+  readonly tlsTrust?: DirectTlsTrust;
+  readonly transport?: ServerDirectEndpointKind;
+  readonly service?: DirectServiceRoute;
 }
 
 export interface PreparedConnection {
@@ -180,6 +195,14 @@ export interface PreparedConnection {
   readonly target: ConnectionTarget;
   /** What the server said about itself while this connection was prepared. */
   readonly descriptor?: ExecutionEnvironmentDescriptor;
+  /** Host transport identity this route was pinned to, when one was verified. */
+  readonly hostKeyFingerprint?: string;
+  /** Which TLS trust this route uses; absent for relay, SSH, and loopback. */
+  readonly tlsTrust?: DirectTlsTrust;
+  /** How this route reaches the host; mobile transports use it to configure peer-to-peer networking. */
+  readonly transport?: ServerDirectEndpointKind;
+  /** Bonjour service and interface that selected this route, when it came from discovery. */
+  readonly service?: DirectServiceRoute;
 }
 
 export type SupervisorConnectionPhase =

@@ -1,0 +1,493 @@
+name: Release fork macOS
+
+# Builds and publishes unsigned-or-signed macOS arm64 and x64 installers for a
+# fork commit. Callers (such as sync-upstream.yml) pass the commit to package.
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit or ref to release
+        required: true
+        type: string
+    secrets:
+      CSC_LINK:
+        required: false
+      CSC_KEY_PASSWORD:
+        required: false
+      APPLE_API_KEY:
+        required: false
+      APPLE_API_KEY_ID:
+        required: false
+      APPLE_API_ISSUER:
+        required: false
+      APPLE_TEAM_ID:
+        required: false
+      MACOS_PROVISIONING_PROFILE:
+        required: false
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Commit or ref to release (defaults to the workflow commit)
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-release-macos
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Resolve version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      ref: ${{ steps.checkout.outputs.ref }}
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - name: Checkout target ref
+        id: checkout
+        shell: bash
+        env:
+          CHECKOUT_REF: ${{ inputs.ref || github.sha }}
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git fetch --no-tags --depth=1 origin "$CHECKOUT_REF"
+          git sparse-checkout set --no-cone '/*' '!/.repos/'
+          git -c checkout.workers=0 checkout --detach FETCH_HEAD
+          echo "ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve next fork release
+        id: version
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        with:
+          script: |
+            const fs = require("node:fs");
+            const { nextForkReleaseVersion } = require("./.github/scripts/fork-release-version.cjs");
+            const desktop = JSON.parse(fs.readFileSync("apps/desktop/package.json", "utf8"));
+            const releases = await github.paginate(github.rest.repos.listReleases, {
+              ...context.repo,
+              per_page: 100,
+            });
+            let version = nextForkReleaseVersion({ baseVersion: desktop.version, releases });
+            // Upstream tags are fetched by the sync merge too, so a candidate can
+            // collide with a tag that has no fork release object yet.
+            for (;;) {
+              try {
+                await github.rest.git.getRef({ ...context.repo, ref: `tags/v${version}` });
+                version = nextForkReleaseVersion({ baseVersion: version });
+              } catch (error) {
+                if (error.status === 404) break;
+                throw error;
+              }
+            }
+            core.info(`Base desktop version ${desktop.version}; next fork release ${version}`);
+            core.setOutput("version", version);
+            core.setOutput("tag", `v${version}`);
+
+  bundle:
+    name: Build JS bundle
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      T3CODE_TELEMETRY_CHANNEL: dev
+    steps:
+      - name: Checkout target ref
+        shell: bash
+        env:
+          CHECKOUT_REF: ${{ needs.resolve.outputs.ref }}
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git fetch --no-tags --depth=1 origin "$CHECKOUT_REF"
+          git sparse-checkout set --no-cone '/*' '!/.repos/'
+          git -c checkout.workers=0 checkout --detach FETCH_HEAD
+
+      - name: Setup build dependencies
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter=t3... --filter=@t3tools/web... --filter=@t3tools/desktop... --filter=@t3tools/scripts...
+          save-pnpm-store: "false"
+
+      - name: Load public configuration
+        run: cp .env.example .env
+
+      - name: Align package versions to release version
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: node scripts/update-release-package-versions.ts "$VERSION"
+
+      - name: Build JS bundle
+        run: vp run build:desktop:bundle
+
+      # upload-artifact skips hidden paths, so keep Vite's build manifest under a
+      # visible name and restore it before packaging reads the client tree.
+      - name: Stage web asset manifest
+        shell: bash
+        run: |
+          manifest=apps/server/dist/client/.vite/manifest.json
+          if [[ -f "$manifest" ]]; then
+            cp "$manifest" apps/server/dist/client/vite-manifest.release.json
+          fi
+
+      - name: Bundle updater manifest merge
+        working-directory: scripts
+        run: |
+          set -euo pipefail
+          node_modules/.bin/esbuild --bundle --platform=node --format=esm \
+            --define:import.meta.main=false --outfile="$RUNNER_TEMP/merge-manifests.mjs" <<'EOF'
+          import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
+          import * as NodeServices from "@effect/platform-node/NodeServices";
+          import * as Effect from "effect/Effect";
+          import { mergeReleaseUpdateManifestFiles } from "./merge-release-update-manifests.ts";
+          NodeRuntime.runMain(
+            mergeReleaseUpdateManifestFiles(process.argv[2]).pipe(Effect.provide(NodeServices.layer)),
+          );
+          EOF
+
+      - name: Upload JS bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fork-js-bundle
+          path: |
+            apps/server/dist
+            apps/desktop/dist-electron
+            !apps/server/dist/client/**/*.map
+            !apps/desktop/dist-electron/**/*.map
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload updater manifest merge
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fork-merge-manifests
+          path: ${{ runner.temp }}/merge-manifests.mjs
+          if-no-files-found: error
+          retention-days: 1
+
+  package:
+    name: Package macOS ${{ matrix.arch }}
+    needs: [resolve, bundle]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-26
+            rust_target: aarch64-apple-darwin
+          - arch: x64
+            runner: macos-26-intel
+            rust_target: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      T3CODE_DESKTOP_UPDATE_REPOSITORY: yuzl1/t3code
+      T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR: "true"
+    steps:
+      - name: Checkout target ref
+        shell: bash
+        env:
+          CHECKOUT_REF: ${{ needs.resolve.outputs.ref }}
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git fetch --no-tags --depth=1 origin "$CHECKOUT_REF"
+          git sparse-checkout set --no-cone '/*' '!/.repos/'
+          git -c checkout.workers=0 checkout --detach FETCH_HEAD
+
+      - name: Setup build dependencies
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter=@t3tools/desktop... --filter=t3... --filter=@t3tools/scripts...
+          save-pnpm-store: "false"
+
+      - name: Load public configuration
+        run: cp .env.example .env
+
+      - name: Align package versions to release version
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: node scripts/update-release-package-versions.ts "$VERSION"
+
+      - name: Download JS bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fork-js-bundle
+          path: apps
+          github-token: ${{ github.token }}
+
+      - name: Restore web asset manifest
+        shell: bash
+        run: |
+          client=apps/server/dist/client
+          if [[ -f "$client/vite-manifest.release.json" ]]; then
+            mkdir -p "$client/.vite"
+            mv "$client/vite-manifest.release.json" "$client/.vite/manifest.json"
+          fi
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.rust_target }}
+
+      - name: Build resource monitor
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --release \
+            --manifest-path native/resource-monitor/Cargo.toml \
+            --target "${{ matrix.rust_target }}"
+
+      - name: Build desktop artifact
+        shell: bash
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID || secrets.APPLE_TEAM_ID }}
+          MACOS_PROVISIONING_PROFILE: ${{ secrets.MACOS_PROVISIONING_PROFILE }}
+          T3CODE_CLERK_PASSKEY_RP_DOMAINS: ${{ vars.CLERK_PASSKEY_RP_DOMAINS }}
+        run: |
+          set -euo pipefail
+          args=(
+            --platform mac
+            --target dmg
+            --arch "${{ matrix.arch }}"
+            --build-version "${{ needs.resolve.outputs.version }}"
+            --skip-build
+            --output-dir release
+            --verbose
+          )
+
+          signing_values=("$CSC_LINK" "$CSC_KEY_PASSWORD" "$APPLE_API_KEY" "$APPLE_API_KEY_ID" "$APPLE_API_ISSUER")
+          configured=0
+          for value in "${signing_values[@]}"; do
+            if [[ -n "$value" ]]; then configured=$((configured + 1)); fi
+          done
+          if (( configured > 0 && configured < 5 )); then
+            echo "::error::macOS signing is partially configured; set CSC_LINK, CSC_KEY_PASSWORD, APPLE_API_KEY, APPLE_API_KEY_ID, and APPLE_API_ISSUER."
+            exit 1
+          fi
+          if (( configured == 5 )); then
+            if [[ -z "$APPLE_TEAM_ID" || -z "$MACOS_PROVISIONING_PROFILE" ]]; then
+              echo "::error::macOS signing requires APPLE_TEAM_ID and MACOS_PROVISIONING_PROFILE."
+              exit 1
+            fi
+            key_path="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8"
+            (umask 077 && printf '%s' "$APPLE_API_KEY" > "$key_path")
+            export APPLE_API_KEY="$key_path"
+            profile_path="$RUNNER_TEMP/t3code.provisionprofile"
+            printf '%s' "$MACOS_PROVISIONING_PROFILE" | base64 -D > "$profile_path"
+            security cms -D -i "$profile_path" >/dev/null
+            export T3CODE_APPLE_TEAM_ID="$APPLE_TEAM_ID"
+            export T3CODE_MACOS_PROVISIONING_PROFILE="$profile_path"
+            args+=(--signed)
+            echo "macOS signing enabled."
+          else
+            echo "::warning::macOS signing secrets are not configured. This build is unsigned and must be approved manually on first launch; automatic updates require a Developer ID-signed and notarized app."
+          fi
+
+          vp run dist:desktop:artifact "${args[@]}"
+
+      - name: Collect and verify release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          shopt -s nullglob
+          for file in release/*.dmg release/*.zip release/*.blockmap release/*.yml; do
+            name="$(basename "$file")"
+            [[ "$name" == "builder-debug.yml" ]] && continue
+            cp "$file" "release-assets/$name"
+          done
+
+          dmgs=(release-assets/*.dmg)
+          zips=(release-assets/*.zip)
+          if (( ${#dmgs[@]} != 1 || ${#zips[@]} != 1 )); then
+            echo "::error::Expected one DMG and one ZIP for ${{ matrix.arch }}, found ${#dmgs[@]} DMGs and ${#zips[@]} ZIPs."
+            ls -la release release-assets
+            exit 1
+          fi
+
+          manifest="release-assets/latest-mac.yml"
+          if [[ ! -f "$manifest" ]]; then
+            echo "::error::electron-builder produced no latest-mac.yml; check the updater publish configuration."
+            exit 1
+          fi
+          if ! grep -q "^version: ${{ needs.resolve.outputs.version }}$" "$manifest"; then
+            echo "::error::latest-mac.yml does not report version ${{ needs.resolve.outputs.version }}."
+            cat "$manifest"
+            exit 1
+          fi
+
+          mount_dir="$(mktemp -d "$RUNNER_TEMP/t3code-dmg.XXXXXX")"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount_dir" "${dmgs[0]}" >/dev/null
+          trap 'hdiutil detach "$mount_dir" -force >/dev/null 2>&1 || true' EXIT
+          app_dir="$(find "$mount_dir" -maxdepth 1 -name '*.app' -print -quit)"
+          update_file="$app_dir/Contents/Resources/app-update.yml"
+          if [[ ! -f "$update_file" ]]; then
+            echo "::error::Packaged app has no Contents/Resources/app-update.yml."
+            exit 1
+          fi
+          cat "$update_file"
+          grep -Eq '^provider: github$' "$update_file"
+          grep -Eq '^owner: yuzl1$' "$update_file"
+          grep -Eq '^repo: t3code$' "$update_file"
+
+          if [[ "${{ matrix.arch }}" == "x64" ]]; then
+            mv "$manifest" "release-assets/latest-mac-x64.yml"
+          fi
+
+      - name: Upload desktop artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fork-desktop-mac-${{ matrix.arch }}
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  publish:
+    name: Publish release
+    needs: [resolve, bundle, package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout workflow scripts
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /.github/actions/setup-ci-deps/
+            /.github/scripts/
+            /package.json
+            /pnpm-workspace.yaml
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Node.js
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install: "false"
+
+      - name: Download desktop artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: fork-desktop-mac-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Download updater manifest merge
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fork-merge-manifests
+          path: ${{ runner.temp }}/merge-manifests
+
+      - name: Merge desktop updater manifests
+        run: node "$RUNNER_TEMP/merge-manifests/merge-manifests.mjs" release-assets
+
+      - name: Validate release assets
+        shell: bash
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          manifest=release-assets/latest-mac.yml
+          if [[ ! -f "$manifest" ]]; then
+            echo "::error::Missing merged latest-mac.yml."
+            exit 1
+          fi
+          grep -Eq "^version: ${VERSION}$" "$manifest"
+          grep -Eq "T3-Code-${VERSION}-arm64\.zip" "$manifest"
+          grep -Eq "T3-Code-${VERSION}-x64\.zip" "$manifest"
+          shopt -s nullglob
+          dmgs=(release-assets/*.dmg)
+          zips=(release-assets/*.zip)
+          if [[ ${#dmgs[@]} -ne 2 || ${#zips[@]} -ne 2 ]]; then
+            echo "::error::Expected two DMGs and two ZIPs, found ${#dmgs[@]} DMGs and ${#zips[@]} ZIPs."
+            exit 1
+          fi
+          cd release-assets
+          sha256sum *.dmg *.zip > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Write release notes
+        shell: bash
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          REF: ${{ needs.resolve.outputs.ref }}
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID || secrets.APPLE_TEAM_ID }}
+          MACOS_PROVISIONING_PROFILE: ${{ secrets.MACOS_PROVISIONING_PROFILE }}
+        run: |
+          set -euo pipefail
+          signed=false
+          if [[ -n "$CSC_LINK" && -n "$CSC_KEY_PASSWORD" && -n "$APPLE_API_KEY" && -n "$APPLE_API_KEY_ID" && -n "$APPLE_API_ISSUER" && -n "$APPLE_TEAM_ID" && -n "$MACOS_PROVISIONING_PROFILE" ]]; then
+            signed=true
+          fi
+          {
+            if [[ "$signed" != "true" ]]; then
+              printf '%s\n\n' '> **Unsigned fork build.** macOS Gatekeeper requires manual approval on first launch. Automatic updates require a Developer ID-signed and notarized build.'
+            fi
+            printf 'Fork build synced from `pingdotgg/t3code`.\n\n'
+            printf -- '- Version: `%s`\n' "$VERSION"
+            printf -- '- Source commit: `%s`\n' "$REF"
+            printf -- '- Update source: `https://github.com/yuzl1/t3code/releases/latest`\n'
+          } > release-notes.md
+
+      - name: Resolve release asset list
+        id: release_files
+        shell: bash
+        run: |
+          {
+            echo 'files<<EOF'
+            printf 'release-assets/T3-Code-*%s\n' {arm64,x64}.{dmg,zip} {arm64,x64}.{dmg,zip}.blockmap
+            echo 'release-assets/latest-mac.yml'
+            echo 'release-assets/SHA256SUMS'
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Publish release
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+          RELEASE_REF: ${{ needs.resolve.outputs.ref }}
+          FILES: ${{ steps.release_files.outputs.files }}
+        with:
+          script: |
+            const { publishRelease } = require('./.github/scripts/publish-release.cjs');
+            await publishRelease({
+              github,
+              context,
+              core,
+              token: process.env.GH_TOKEN,
+              release: {
+                channel: 'stable',
+                tag: process.env.RELEASE_TAG,
+                target: process.env.RELEASE_REF,
+                name: `T3 Code v${process.env.RELEASE_VERSION}`,
+                notesFile: 'release-notes.md',
+                previousTag: '',
+                isPrerelease: false,
+                files: process.env.FILES.split('\n').filter(Boolean),
+              },
+            });

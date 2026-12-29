@@ -383,6 +383,18 @@ public final class T3StartupPrefetch: @unchecked Sendable {
         let connectionId = profile["connectionId"] as? String,
         let httpBaseUrl = profile["httpBaseUrl"] as? String
       else { continue }
+      // This URLSession path has no per-route pin, interface, or service binding. Any
+      // route that carries transport metadata must use the native direct transport instead.
+      let routeKeys = [
+        "hostKeyFingerprint", "tlsTrust", "transport", "serviceName", "serviceType",
+        "serviceDomain", "serviceInterface", "connectAddress",
+      ]
+      if routeKeys.contains(where: { key in
+        guard let value = profile[key] as? String else { return false }
+        return !value.isEmpty
+      }) {
+        continue
+      }
       profileById[connectionId] = (httpBaseUrl, profile["wsBaseUrl"] as? String)
     }
 

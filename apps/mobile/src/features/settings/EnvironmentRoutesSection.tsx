@@ -50,9 +50,12 @@ const REMOVE_SIZE = 20;
 const ROUTE_ICONS: Record<ConnectionRouteKind, AppSymbolName> = {
   relay: "cloud",
   loopback: "desktopcomputer",
+  usb: "cable.connector",
+  awdl: { ios: "dot.radiowaves.left.and.right", android: "public" },
   lan: "wifi",
   tailnet: "point.3.connected.trianglepath.dotted",
   vpn: { ios: "lock.shield", android: "lock" },
+  remote: "globe",
   public: "globe",
   ssh: "terminal",
 };

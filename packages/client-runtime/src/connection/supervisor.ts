@@ -1,4 +1,5 @@
 import { WS_METHODS } from "@t3tools/contracts/rpc";
+import type { DirectTlsTrust } from "@t3tools/contracts/server";
 import { msg } from "gt-i18n";
 import { translatableDetail } from "../errors/translatable.ts";
 import { withRelayClientTracing } from "@t3tools/shared/relayTracing";
@@ -251,6 +252,11 @@ export interface EnvironmentSupervisorOptions {
   ) => Effect.Effect<Option.Option<ConnectionCatalogEntry>, ConnectionPersistenceError>;
   /** Records the active route id after connecting so future cold starts skip dead routes. */
   readonly rememberConnectedRoute?: (routeId: string) => Effect.Effect<void>;
+  /** Saves the TLS policy that connected, so an ambiguous Remote Access address does not probe again. */
+  readonly rememberRouteTlsTrust?: (
+    routeId: string,
+    tlsTrust: DirectTlsTrust,
+  ) => Effect.Effect<void>;
 }
 
 function retryDelayMs(failureCount: number, random: number): number {
@@ -371,7 +377,10 @@ export class EnvironmentSupervisor extends Context.Service<
     readonly retryNow: Effect.Effect<void>;
     /** Verifies the live session's HTTP origin and switches to a ready alternate route if it stopped answering. */
     readonly checkHttpOrigin?: Effect.Effect<void>;
-    readonly updateEntry?: (entry: ConnectionCatalogEntry) => Effect.Effect<void>;
+    readonly updateEntry?: (
+      entry: ConnectionCatalogEntry,
+      options?: { readonly wakeRoutes?: boolean },
+    ) => Effect.Effect<void>;
     /**
      * Resolves once the supervisor is torn down (environment replaced or removed). `state` keeps
      * its last phase then, since publishing one would show the environment as switched off.
@@ -1779,6 +1788,14 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     if (options?.rememberConnectedRoute !== undefined) {
       yield* options.rememberConnectedRoute(activeRouteId).pipe(Effect.forkIn(supervisorScope));
     }
+    if (
+      options?.rememberRouteTlsTrust !== undefined &&
+      connectedLease.prepared.tlsTrust !== undefined
+    ) {
+      yield* options
+        .rememberRouteTlsTrust(activeRouteId, connectedLease.prepared.tlsTrust)
+        .pipe(Effect.forkIn(supervisorScope));
+    }
     if (ledWithLastRoute && active.upgraded !== true) {
       yield* requestBetterRouteCheck(connectedLease);
     }
@@ -2200,7 +2217,21 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     Effect.withSpan("EnvironmentSupervisor.checkHttpOrigin"),
   );
 
-  const updateEntry = (next: ConnectionCatalogEntry) => Ref.set(currentEntry, next);
+  const updateEntry = (next: ConnectionCatalogEntry, options?: { readonly wakeRoutes?: boolean }) =>
+    Ref.set(currentEntry, next).pipe(
+      Effect.andThen(
+        options?.wakeRoutes === true
+          ? Ref.get(activeLease).pipe(
+              Effect.flatMap(
+                Option.match({
+                  onNone: () => signal({ _tag: "RetryRequested" }),
+                  onSome: (lease) => requestBetterRouteCheck(lease),
+                }),
+              ),
+            )
+          : Effect.void,
+      ),
+    );
 
   return EnvironmentSupervisor.of({
     target,

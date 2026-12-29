@@ -1,7 +1,12 @@
-import { ClientCapabilities, PlatformConnectionSource } from "@t3tools/client-runtime/platform";
+import {
+  ClientCapabilities,
+  DirectTransport,
+  PlatformConnectionSource,
+} from "@t3tools/client-runtime/platform";
 import {
   ConnectionBlockedError,
   ConnectionTransientError,
+  DirectDiscoverySource,
   Wakeups,
 } from "@t3tools/client-runtime/connection";
 import { managedRelayAccountChanges, managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
@@ -20,6 +25,7 @@ import { AppState } from "react-native";
 
 import { authClientMetadata } from "../lib/authClientMetadata";
 import * as Runtime from "../lib/runtime";
+import { directTransportBridge, scanDirectEnvironments } from "../native/directTransport";
 import * as MobileStorage from "../persistence/mobile-storage";
 import { appAtomRegistry } from "../state/atom-registry";
 import { mobileApplicationActiveWakeup } from "./app-state-wakeups";
@@ -179,6 +185,71 @@ const layerPlatformConnectionSource = Layer.succeed(
   }),
 );
 
+const layerDirectDiscoverySource = Layer.succeed(
+  DirectDiscoverySource.DirectDiscoverySource,
+  DirectDiscoverySource.DirectDiscoverySource.of({
+    scan: Effect.promise(scanDirectEnvironments).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Native direct environment discovery failed.", { cause }).pipe(
+          Effect.as([]),
+        ),
+      ),
+    ),
+    changes: Stream.merge(
+      networkPathChanges.pipe(Stream.map(() => undefined)),
+      Stream.callback<void>((queue) =>
+        Effect.acquireRelease(
+          Effect.sync(() =>
+            AppState.addEventListener("change", (state) => {
+              if (state === "active") Queue.offerUnsafe(queue, undefined);
+            }),
+          ),
+          (subscription) => Effect.sync(() => subscription.remove()),
+        ).pipe(Effect.asVoid),
+      ),
+    ),
+  }),
+);
+
+const layerDirectTransport = Layer.succeed(
+  DirectTransport.DirectTransport,
+  DirectTransport.DirectTransport.of({
+    httpClientFor: Effect.fn("DirectTransport.DirectTransport.httpClientFor")(
+      (
+        target,
+        standard,
+      ): Effect.Effect<DirectTransport.StandardHttpClient, ConnectionBlockedError> => {
+        if (!DirectTransport.needsRouteAwareDirectTransport(target)) {
+          return Effect.succeed(standard);
+        }
+        if (directTransportBridge === null) {
+          return Effect.fail(DirectTransport.directTransportUnsupported());
+        }
+        return DirectTransport.makeNativeDirectHttpClient(directTransportBridge.sendHttp, target);
+      },
+    ),
+    webSocketConstructorFor: Effect.fn("DirectTransport.DirectTransport.webSocketConstructorFor")(
+      (
+        target,
+        standard,
+      ): Effect.Effect<DirectTransport.StandardWebSocketConstructor, ConnectionBlockedError> => {
+        if (!DirectTransport.needsRouteAwareDirectTransport(target)) {
+          return Effect.succeed(standard);
+        }
+        if (directTransportBridge === null) {
+          return Effect.fail(DirectTransport.directTransportUnsupported());
+        }
+        return Effect.succeed(
+          DirectTransport.makeNativeDirectWebSocketConstructor(
+            directTransportBridge.openWebSocket,
+            target,
+          ),
+        );
+      },
+    ),
+  }),
+);
+
 const layerProvidedConnectionStorage = ConnectionStorage.layer.pipe(Layer.provide(Runtime.layer));
 const layerProvidedCapabilities = layerCapabilities.pipe(Layer.provide(Runtime.layer));
 
@@ -189,6 +260,8 @@ type ConnectionPlatformLayerSource =
   | typeof layerWakeups
   | typeof layerProvidedCapabilities
   | typeof layerPlatformConnectionSource
+  | typeof layerDirectDiscoverySource
+  | typeof layerDirectTransport
   | typeof EnvironmentOwnedDataCleanup.layer;
 
 export const layer: Layer.Layer<
@@ -202,5 +275,7 @@ export const layer: Layer.Layer<
   layerWakeups,
   layerProvidedCapabilities,
   layerPlatformConnectionSource,
+  layerDirectDiscoverySource,
+  layerDirectTransport,
   EnvironmentOwnedDataCleanup.layer,
 );

@@ -46,7 +46,7 @@ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as EnvironmentAuth from "./EnvironmentAuth.ts";
 import * as SessionStore from "./SessionStore.ts";
 import { traceAuthenticatedRelayRequest, traceRelayRequest } from "../cloud/traceRelayRequest.ts";
-import { deriveAuthClientMetadata } from "./utils.ts";
+import { deriveAuthClientMetadata, isLoopbackPeerRequest } from "./utils.ts";
 import { checkRequestDpopProof } from "./dpop.ts";
 import { requestUrl } from "../requestUrl.ts";
 
@@ -365,6 +365,7 @@ export const layer = HttpApiBuilder.group(
                 EnvironmentAuth.isBrowserCookieCredential(previousCredential.source)
                 ? previousCredential.token
                 : undefined,
+              { allowDesktopBootstrap: isLoopbackPeerRequest(request) },
             );
             const cookieName = result.cookieName ?? sessions.cookieName;
             const selectedCookie = yield* Effect.fromResult(
@@ -462,8 +463,12 @@ export const layer = HttpApiBuilder.group(
                 },
               }),
               proof
-                ? { proofKeyThumbprint: proof.thumbprint, consumeProof: proof.consume }
-                : undefined,
+                ? {
+                    proofKeyThumbprint: proof.thumbprint,
+                    consumeProof: proof.consume,
+                    allowDesktopBootstrap: isLoopbackPeerRequest(request),
+                  }
+                : { allowDesktopBootstrap: isLoopbackPeerRequest(request) },
             );
           },
           traceRelayRequest,

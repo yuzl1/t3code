@@ -1,0 +1,109 @@
+# Fork upstream sync and releases
+
+## Upstream sync
+
+`.github/workflows/sync-upstream.yml` checks `pingdotgg/t3code` every six hours and can also be
+started manually. It merges upstream `main` into the fork, runs the repository build, and only then
+pushes the result to fork `main`.
+
+The workflow uses a fast-forward push only. A merge conflict, build failure, or fork `main` move
+while the build runs fails the job without pushing. It does not force-push or resolve conflicts.
+When a merge conflict stops a run, resolve it locally and push the result before the next run.
+
+After a successful push, the workflow calls `.github/workflows/fork-release-macos.yml` with the
+merged commit SHA. That workflow builds and publishes the matching fork desktop release. A push
+from the sync job is a normal push, so GitHub Actions on fork `main` still runs the repository's
+other checks as usual.
+
+## Fork release workflow
+
+`.github/workflows/fork-release-macos.yml` can be called by `sync-upstream.yml` or dispatched by
+hand:
+
+```sh
+gh workflow run fork-release-macos.yml --repo yuzl1/t3code -f ref=main
+```
+
+The workflow runs on GitHub-hosted macOS runners and produces:
+
+- `macos-26` (arm64) and `macos-26-intel` (x64) DMG and ZIP installers.
+- `latest-mac.yml` containing both architectures, plus `.blockmap` files for differential updates.
+- `SHA256SUMS` covering every DMG and ZIP.
+- An app whose `Contents/Resources/app-update.yml` points at `yuzl1/t3code`.
+
+The JavaScript bundle (server, web client and Electron main) is built once on Ubuntu and reused by
+both macOS packaging jobs. The release is published atomically as a draft first and becomes public
+only after every asset is uploaded. A retry reuses the same draft for that version.
+
+### Version selection
+
+`.github/scripts/fork-release-version.cjs` chooses the next stable `X.Y.Z` version:
+
+- Start from `apps/desktop/package.json` at the commit being released.
+- Also consider every published, non-draft, non-prerelease release in `yuzl1/t3code`.
+- Pick the highest `major.minor.patch` and increment the patch.
+- Skip a version whose git tag already exists in the fork, including tags merged from upstream.
+
+Draft and prerelease versions never consume a version number, so a failed build does not leave a
+gap. The version is a plain stable semver, which the desktop updater (`latest-mac.yml`) can follow.
+The fork publishes desktop artifacts only; the CLI installer and `t3 update` keep using the
+upstream `pingdotgg/t3code` release archives.
+
+## macOS signing and auto-update
+
+macOS automatic updates require a Developer ID-signed and notarized app. The release workflow
+supports signing and notarization once these repository secrets and variables are configured:
+
+| Name                         | Kind                | Purpose                                               |
+| ---------------------------- | ------------------- | ----------------------------------------------------- |
+| `CSC_LINK`                   | secret              | Developer ID Application certificate (base64 or path) |
+| `CSC_KEY_PASSWORD`           | secret              | Certificate password                                  |
+| `APPLE_API_KEY`              | secret              | App Store Connect API key contents                    |
+| `APPLE_API_KEY_ID`           | secret              | API key ID                                            |
+| `APPLE_API_ISSUER`           | secret              | API key issuer ID                                     |
+| `MACOS_PROVISIONING_PROFILE` | secret              | Base64 provisioning profile                           |
+| `APPLE_TEAM_ID`              | variable or secret  | Ten-character Apple Developer Team ID                 |
+| `CLERK_PASSKEY_RP_DOMAINS`   | variable (optional) | Passkey RP domains for signed builds                  |
+
+When all five signing secrets are present, the packaging job writes the API key, decodes the
+provisioning profile, passes `--signed` to the build script and notarizes through Apple. When none
+are present it still builds an unsigned app for local use.
+
+Without signing credentials:
+
+- Gatekeeper requires a manual approval on first launch (`xattr -dr com.apple.quarantine` or
+  System Settings → Privacy & Security).
+- Squirrel.Mac cannot reliably install in-place updates. Treat the published DMG/ZIP as a manual
+  download until signing is configured.
+
+Partially configured signing credentials fail the packaging job rather than silently producing an
+unsigned build.
+
+## First-time activation
+
+The scheduled sync and release workflows only run from the fork's default branch. Before the
+automation is active, the workflow files and the fork's implementation changes must be committed
+and pushed to `yuzl1/t3code` `main`. The repository must have Actions enabled and allow workflows
+to write contents (`Settings → Actions → General → Workflow permissions`).
+
+After the first push, verify:
+
+```sh
+gh workflow list --repo yuzl1/t3code
+gh run list --repo yuzl1/t3code --workflow sync-upstream.yml
+gh release list --repo yuzl1/t3code
+```
+
+The first published release gets the next patch after the current
+`apps/desktop/package.json` version. Later sync runs advance it monotonically.
+
+## Local sync
+
+For a local sync, keep the fork's changes on `main` and merge the upstream branch normally:
+
+```sh
+git fetch upstream main
+git merge upstream/main
+vp run build
+git push origin main
+```

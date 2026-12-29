@@ -4,6 +4,7 @@ import { AuthAccessTokenType, connectDeviceVerificationCode } from "@t3tools/con
 import { type ClientConnectionMethod, EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
 import { RelayEnvironmentConnectScope } from "@t3tools/contracts/relay";
+import type { DirectTlsTrust, ServerDirectEndpointKind } from "@t3tools/contracts/server";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { withRelayClientTracing } from "@t3tools/shared/relayTracing";
 import {
@@ -27,11 +28,14 @@ import {
   ConnectionTransientError,
   type ConnectionAttemptError,
   type DirectDpopConnection,
+  type DirectServiceRoute,
 } from "../connection/model.ts";
 import { isNearbyAddress } from "../connection/routes.ts";
+import { verifyRemoteHostIdentity } from "../connection/hostIdentity.ts";
 import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
 import { environmentEndpointUrl } from "../environment/endpoint.ts";
 import * as ClientCapabilities from "../platform/capabilities.ts";
+import * as DirectTransport from "../platform/directTransport.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
 import * as TokenStore from "./tokenStore.ts";
 import * as Clock from "effect/Clock";
@@ -59,6 +63,9 @@ export interface AuthorizedRemoteEnvironment {
   readonly socketHeaders?: Readonly<Record<string, string>>;
   readonly httpAuthorization: PreparedHttpAuthorization;
   readonly descriptor?: ExecutionEnvironmentDescriptor;
+  readonly tlsTrust?: DirectTlsTrust;
+  readonly transport?: ServerDirectEndpointKind;
+  readonly service?: DirectServiceRoute;
 }
 
 export interface RemoteEnvironmentAuthorizationOptions {
@@ -74,6 +81,10 @@ export interface AuthorizedRemoteHttpEnvironment {
   readonly label: string;
   readonly httpBaseUrl: string;
   readonly httpAuthorization: Extract<PreparedHttpAuthorization, { readonly _tag: "Dpop" }>;
+  readonly hostKeyFingerprint?: string;
+  readonly tlsTrust?: DirectTlsTrust;
+  readonly transport?: ServerDirectEndpointKind;
+  readonly service?: DirectServiceRoute;
 }
 
 export class RemoteEnvironmentAuthorization extends Context.Service<
@@ -85,6 +96,10 @@ export class RemoteEnvironmentAuthorization extends Context.Service<
       readonly wsBaseUrl: string;
       readonly bearerToken: string;
       readonly connectionMethod: ClientConnectionMethod;
+      readonly expectedHostKeyFingerprint?: string;
+      readonly tlsTrust?: DirectTlsTrust;
+      readonly transport?: ServerDirectEndpointKind;
+      readonly service?: DirectServiceRoute;
     }) => Effect.Effect<AuthorizedRemoteEnvironment, ConnectionAttemptError>;
     readonly authorizeDpop: (input: {
       readonly expectedEnvironmentId: EnvironmentId;
@@ -93,7 +108,14 @@ export class RemoteEnvironmentAuthorization extends Context.Service<
        * for the URL it signs, so a token from the relay also works on the
        * environment's LAN or tailnet address.
        */
-      readonly directEndpoint?: { readonly httpBaseUrl: string; readonly wsBaseUrl: string };
+      readonly directEndpoint?: {
+        readonly httpBaseUrl: string;
+        readonly wsBaseUrl: string;
+        readonly expectedHostKeyFingerprint?: string;
+        readonly tlsTrust?: DirectTlsTrust;
+        readonly transport?: ServerDirectEndpointKind;
+        readonly service?: DirectServiceRoute;
+      };
     }) => Effect.Effect<AuthorizedRemoteEnvironment, ConnectionAttemptError>;
     /** A saved address paired with this device's DPoP key, which renews with the host itself. */
     readonly authorizeDirectDpop: (input: {
@@ -101,6 +123,10 @@ export class RemoteEnvironmentAuthorization extends Context.Service<
       readonly connectionId: string;
       readonly httpBaseUrl: string;
       readonly wsBaseUrl: string;
+      readonly expectedHostKeyFingerprint?: string;
+      readonly tlsTrust?: DirectTlsTrust;
+      readonly transport?: ServerDirectEndpointKind;
+      readonly service?: DirectServiceRoute;
     }) => Effect.Effect<AuthorizedRemoteEnvironment, ConnectionAttemptError>;
     readonly authorizeDirectDpopHttp: (
       connection: DirectDpopConnection,
@@ -113,6 +139,10 @@ export class RemoteEnvironmentAuthorization extends Context.Service<
       readonly expectedEnvironmentId: EnvironmentId;
       readonly rejectedAccessToken?: string;
       readonly directHttpBaseUrl?: string;
+      readonly directHostKeyFingerprint?: string;
+      readonly directTlsTrust?: DirectTlsTrust;
+      readonly directTransport?: ServerDirectEndpointKind;
+      readonly directService?: DirectServiceRoute;
     }) => Effect.Effect<AuthorizedRemoteHttpEnvironment, ConnectionAttemptError>;
     /**
      * Lets the next direct authorization of this address skip its own descriptor
@@ -122,6 +152,8 @@ export class RemoteEnvironmentAuthorization extends Context.Service<
       httpBaseUrl: string,
       descriptor: Option.Option<ExecutionEnvironmentDescriptor>,
       keepsItsHost: boolean,
+      transport?: ServerDirectEndpointKind,
+      service?: DirectServiceRoute,
     ) => Effect.Effect<void>;
     /**
      * Renews a live socket's token before it expires, so the server moves the
@@ -150,8 +182,28 @@ interface IssuedDpopToken {
   readonly descriptor?: ExecutionEnvironmentDescriptor;
 }
 
-const pendingTokenKey = (environmentId: EnvironmentId, directHttpBaseUrl: string | undefined) =>
-  JSON.stringify([environmentId, directHttpBaseUrl ?? null]);
+const pendingTokenKey = (
+  environmentId: EnvironmentId,
+  directHttpBaseUrl: string | undefined,
+  directTlsTrust: DirectTlsTrust | undefined,
+  directHostKeyFingerprint: string | undefined,
+  directTransport: ServerDirectEndpointKind | undefined,
+  directService: DirectServiceRoute | undefined,
+) =>
+  JSON.stringify([
+    environmentId,
+    directHttpBaseUrl ?? null,
+    directTlsTrust ?? null,
+    directHostKeyFingerprint ?? null,
+    directTransport ?? null,
+    directService ?? null,
+  ]);
+
+const checkedDescriptorKey = (
+  httpBaseUrl: string,
+  transport: ServerDirectEndpointKind | undefined,
+  service: DirectServiceRoute | undefined,
+) => JSON.stringify([httpBaseUrl, transport ?? null, service ?? null]);
 
 function mapDpopSocketError(
   error: RemoteEnvironmentAuthError | ConnectionAttemptError,
@@ -205,6 +257,26 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
   const tokenStore = yield* TokenStore.RemoteDpopAccessTokenStore;
   const credentials = yield* ConnectionCredentialStore.ConnectionCredentialStore;
   const httpClient = yield* HttpClient.HttpClient;
+  const directTransport = yield* DirectTransport.DirectTransport;
+  const directHttpClientFor = (input: {
+    readonly httpBaseUrl: string;
+    readonly hostKeyFingerprint?: string;
+    readonly tlsTrust?: DirectTlsTrust;
+    readonly transport?: ServerDirectEndpointKind;
+    readonly service?: DirectServiceRoute;
+  }) =>
+    directTransport.httpClientFor(
+      {
+        httpBaseUrl: input.httpBaseUrl,
+        ...(input.hostKeyFingerprint === undefined
+          ? {}
+          : { hostKeyFingerprint: input.hostKeyFingerprint }),
+        ...(input.tlsTrust === undefined ? {} : { tlsTrust: input.tlsTrust }),
+        ...(input.transport === undefined ? {} : { transport: input.transport }),
+        ...(input.service === undefined ? {} : { service: input.service }),
+      },
+      httpClient,
+    );
   const tokenLock = yield* Semaphore.make(1);
   const startedAt = yield* Clock.monotonicTimeNanos;
   const directTokenLocks = yield* KeyedLock.make<string>();
@@ -241,12 +313,39 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
       readonly expectedEnvironmentId: EnvironmentId;
       readonly httpBaseUrl: string;
       readonly connectionMethod: ClientConnectionMethod;
+      readonly expectedHostKeyFingerprint?: string;
+      readonly tlsTrust?: DirectTlsTrust;
+      readonly transport?: ServerDirectEndpointKind;
+      readonly service?: DirectServiceRoute;
     }) {
-      const checked = checkedDescriptors.get(input.httpBaseUrl);
-      checkedDescriptors.delete(input.httpBaseUrl);
+      const endpointHttpClient = yield* directHttpClientFor({
+        httpBaseUrl: input.httpBaseUrl,
+        ...(input.expectedHostKeyFingerprint === undefined
+          ? {}
+          : { hostKeyFingerprint: input.expectedHostKeyFingerprint }),
+        ...(input.tlsTrust === undefined ? {} : { tlsTrust: input.tlsTrust }),
+        ...(input.transport === undefined ? {} : { transport: input.transport }),
+        ...(input.service === undefined ? {} : { service: input.service }),
+      });
+      const timeoutMs =
+        input.connectionMethod === "direct" && isNearbyAddress(input.httpBaseUrl)
+          ? NEARBY_DESCRIPTOR_TIMEOUT_MS
+          : undefined;
+      const verifiedHostKeyFingerprint = yield* verifyRemoteHostIdentity({
+        httpBaseUrl: input.httpBaseUrl,
+        expectedEnvironmentId: input.expectedEnvironmentId,
+        ...(input.expectedHostKeyFingerprint === undefined
+          ? {}
+          : { expectedHostKeyFingerprint: input.expectedHostKeyFingerprint }),
+        ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      }).pipe(Effect.provideService(HttpClient.HttpClient, endpointHttpClient));
+      const checkedKey = checkedDescriptorKey(input.httpBaseUrl, input.transport, input.service);
+      const checked = checkedDescriptors.get(checkedKey);
+      checkedDescriptors.delete(checkedKey);
       // A remembered mismatch still reads again, so a host that answers for the
       // right environment a moment later is not blocked.
       const descriptor =
+        verifiedHostKeyFingerprint !== null &&
         checked !== undefined &&
         checked.descriptor.environmentId === input.expectedEnvironmentId &&
         (yield* Clock.monotonicTimeNanos) - checked.at <= CHECKED_DESCRIPTOR_TTL_NANOS
@@ -255,10 +354,8 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
               input.httpBaseUrl,
               input.connectionMethod,
               // An SSH forward listens on loopback but reaches a remote host.
-              input.connectionMethod === "direct" && isNearbyAddress(input.httpBaseUrl)
-                ? NEARBY_DESCRIPTOR_TIMEOUT_MS
-                : undefined,
-            ).pipe(Effect.provideService(HttpClient.HttpClient, httpClient));
+              timeoutMs,
+            ).pipe(Effect.provideService(HttpClient.HttpClient, endpointHttpClient));
       if (descriptor.environmentId !== input.expectedEnvironmentId) {
         return yield* environmentMismatchError({
           expected: input.expectedEnvironmentId,
@@ -278,8 +375,21 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
       readonly wsBaseUrl: string;
       readonly bearerToken: string;
       readonly connectionMethod: ClientConnectionMethod;
+      readonly expectedHostKeyFingerprint?: string;
+      readonly tlsTrust?: DirectTlsTrust;
+      readonly transport?: ServerDirectEndpointKind;
+      readonly service?: DirectServiceRoute;
     }) {
       const descriptor = yield* verifyDirectEndpoint(input);
+      const endpointHttpClient = yield* directHttpClientFor({
+        httpBaseUrl: input.httpBaseUrl,
+        ...(input.expectedHostKeyFingerprint === undefined
+          ? {}
+          : { hostKeyFingerprint: input.expectedHostKeyFingerprint }),
+        ...(input.tlsTrust === undefined ? {} : { tlsTrust: input.tlsTrust }),
+        ...(input.transport === undefined ? {} : { transport: input.transport }),
+        ...(input.service === undefined ? {} : { service: input.service }),
+      });
       const socket =
         options.directWebSocketHeaders === true
           ? yield* resolveDirectBearerWebSocketConnection({
@@ -297,7 +407,7 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
                 connectionMethod: input.connectionMethod,
               }).pipe(
                 Effect.mapError(mapRemoteEnvironmentError),
-                Effect.provideService(HttpClient.HttpClient, httpClient),
+                Effect.provideService(HttpClient.HttpClient, endpointHttpClient),
               ),
             };
       return {
@@ -306,6 +416,9 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
         httpBaseUrl: input.httpBaseUrl,
         ...socket,
         descriptor,
+        ...(input.tlsTrust === undefined ? {} : { tlsTrust: input.tlsTrust }),
+        ...(input.transport === undefined ? {} : { transport: input.transport }),
+        ...(input.service === undefined ? {} : { service: input.service }),
         httpAuthorization: {
           _tag: "Bearer" as const,
           token: input.bearerToken,
@@ -318,9 +431,32 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
     function* (
       token: TokenStore.RemoteDpopAccessToken,
       timeoutMs?: number,
-      directEndpoint?: { readonly httpBaseUrl: string; readonly wsBaseUrl: string },
+      directEndpoint?: {
+        readonly httpBaseUrl: string;
+        readonly wsBaseUrl: string;
+        readonly expectedHostKeyFingerprint?: string;
+        readonly tlsTrust?: DirectTlsTrust;
+        readonly transport?: ServerDirectEndpointKind;
+        readonly service?: DirectServiceRoute;
+      },
     ) {
       const endpoint = directEndpoint ?? token.endpoint;
+      const endpointHttpClient =
+        directEndpoint === undefined
+          ? httpClient
+          : yield* directHttpClientFor({
+              httpBaseUrl: directEndpoint.httpBaseUrl,
+              ...(directEndpoint.expectedHostKeyFingerprint === undefined
+                ? {}
+                : { hostKeyFingerprint: directEndpoint.expectedHostKeyFingerprint }),
+              ...(directEndpoint.tlsTrust === undefined
+                ? {}
+                : { tlsTrust: directEndpoint.tlsTrust }),
+              ...(directEndpoint.transport === undefined
+                ? {}
+                : { transport: directEndpoint.transport }),
+              ...(directEndpoint.service === undefined ? {} : { service: directEndpoint.service }),
+            });
       return yield* resolveRemoteDpopWebSocketConnectionUrl({
         wsBaseUrl: endpoint.wsBaseUrl,
         httpBaseUrl: endpoint.httpBaseUrl,
@@ -338,9 +474,8 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
         clientMetadata: presentation.metadata,
         connectionMethod: directEndpoint === undefined ? "relay" : "direct",
         ...(timeoutMs === undefined ? {} : { timeoutMs }),
-      });
+      }).pipe(Effect.provideService(HttpClient.HttpClient, endpointHttpClient));
     },
-    Effect.provideService(HttpClient.HttpClient, httpClient),
   );
 
   const sessionChanged = () =>
@@ -432,14 +567,30 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
       thumbprint: string,
       identity: ClientCapabilities.CloudSessionIdentity,
       directHttpBaseUrl?: string,
+      directTlsTrust?: DirectTlsTrust,
+      directHostKeyFingerprint?: string,
+      directTransport?: ServerDirectEndpointKind,
+      directService?: DirectServiceRoute,
     ) {
       const bootstrap = yield* obtainBootstrap(environmentId, identity);
       // A LAN address can change hosts during the cloud call. Check it again before signing.
       const httpBaseUrl = directHttpBaseUrl ?? bootstrap.endpoint.httpBaseUrl;
       const connectionMethod = directHttpBaseUrl === undefined ? "relay" : "direct";
+      const endpointHttpClient =
+        directHttpBaseUrl === undefined
+          ? httpClient
+          : yield* directHttpClientFor({
+              httpBaseUrl: directHttpBaseUrl,
+              ...(directHostKeyFingerprint === undefined
+                ? {}
+                : { hostKeyFingerprint: directHostKeyFingerprint }),
+              ...(directTlsTrust === undefined ? {} : { tlsTrust: directTlsTrust }),
+              ...(directTransport === undefined ? {} : { transport: directTransport }),
+              ...(directService === undefined ? {} : { service: directService }),
+            });
       const descriptor = yield* fetchDescriptor(httpBaseUrl, connectionMethod).pipe(
         Effect.provideService(FetchHttpClient.RequestInit, { cache: "no-store" }),
-        Effect.provideService(HttpClient.HttpClient, httpClient),
+        Effect.provideService(HttpClient.HttpClient, endpointHttpClient),
         Effect.withSpan("environment.authorization.descriptor"),
       );
       if (descriptor.environmentId !== environmentId) {
@@ -474,7 +625,7 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
             ? approvalPendingError(descriptor.label, thumbprint, error.traceId, connectionMethod)
             : mapRemoteDpopEnvironmentError(error, connectionMethod),
         ),
-        Effect.provideService(HttpClient.HttpClient, httpClient),
+        Effect.provideService(HttpClient.HttpClient, endpointHttpClient),
         Effect.withSpan("environment.authorization.accessToken.exchange"),
       );
       const issuedAt = yield* Clock.currentTimeMillis;
@@ -544,7 +695,14 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
         if (input.rejectedAccessToken !== undefined) {
           yield* removeRejectedToken(input.expectedEnvironmentId, input.rejectedAccessToken);
         }
-        const key = pendingTokenKey(input.expectedEnvironmentId, input.directHttpBaseUrl);
+        const key = pendingTokenKey(
+          input.expectedEnvironmentId,
+          input.directHttpBaseUrl,
+          input.directTlsTrust,
+          input.directHostKeyFingerprint,
+          input.directTransport,
+          input.directService,
+        );
         const pending = pendingTokens.get(key);
         if (pending?.identity === identity && pending.thumbprint === thumbprint) {
           return { issued: pending.issued, fromCache: false };
@@ -557,6 +715,10 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
           thumbprint,
           identity,
           input.directHttpBaseUrl,
+          input.directTlsTrust,
+          input.directHostKeyFingerprint,
+          input.directTransport,
+          input.directService,
         ).pipe(
           Effect.flatMap((issued) =>
             tokenLock.withPermits(1)(
@@ -659,6 +821,15 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
               proofError(msg("Could not create the environment authorization proof.")),
             ),
           );
+        const endpointHttpClient = yield* directHttpClientFor({
+          httpBaseUrl: connection.httpBaseUrl,
+          ...(connection.hostKeyFingerprint === undefined
+            ? {}
+            : { hostKeyFingerprint: connection.hostKeyFingerprint }),
+          ...(connection.tlsTrust === undefined ? {} : { tlsTrust: connection.tlsTrust }),
+          ...(connection.transport === undefined ? {} : { transport: connection.transport }),
+          ...(connection.service === undefined ? {} : { service: connection.service }),
+        });
         const access = yield* exchangeRemoteDpopAccessToken({
           httpBaseUrl: connection.httpBaseUrl,
           credential: current.accessToken,
@@ -666,7 +837,7 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
           dpopProof: proof,
         }).pipe(
           Effect.mapError((error) => mapRemoteDpopEnvironmentError(error, "direct")),
-          Effect.provideService(HttpClient.HttpClient, httpClient),
+          Effect.provideService(HttpClient.HttpClient, endpointHttpClient),
           Effect.withSpan("environment.authorization.directRenewal"),
         );
         const renewed = new DpopConnectionCredential({
@@ -698,8 +869,32 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
         expectedEnvironmentId: input.expectedEnvironmentId,
         httpBaseUrl: input.httpBaseUrl,
         connectionMethod: "direct",
+        ...(input.expectedHostKeyFingerprint === undefined
+          ? {}
+          : { expectedHostKeyFingerprint: input.expectedHostKeyFingerprint }),
+        ...(input.tlsTrust === undefined ? {} : { tlsTrust: input.tlsTrust }),
+        ...(input.transport === undefined ? {} : { transport: input.transport }),
+        ...(input.service === undefined ? {} : { service: input.service }),
       });
-      const connection = { connectionId: input.connectionId, httpBaseUrl: input.httpBaseUrl };
+      const connection = {
+        connectionId: input.connectionId,
+        httpBaseUrl: input.httpBaseUrl,
+        ...(input.expectedHostKeyFingerprint === undefined
+          ? {}
+          : { hostKeyFingerprint: input.expectedHostKeyFingerprint }),
+        ...(input.tlsTrust === undefined ? {} : { tlsTrust: input.tlsTrust }),
+        ...(input.transport === undefined ? {} : { transport: input.transport }),
+        ...(input.service === undefined ? {} : { service: input.service }),
+      };
+      const endpointHttpClient = yield* directHttpClientFor({
+        httpBaseUrl: input.httpBaseUrl,
+        ...(input.expectedHostKeyFingerprint === undefined
+          ? {}
+          : { hostKeyFingerprint: input.expectedHostKeyFingerprint }),
+        ...(input.tlsTrust === undefined ? {} : { tlsTrust: input.tlsTrust }),
+        ...(input.transport === undefined ? {} : { transport: input.transport }),
+        ...(input.service === undefined ? {} : { service: input.service }),
+      });
       const openSocket = (credential: DpopConnectionCredential) =>
         resolveRemoteDpopWebSocketConnectionUrl({
           wsBaseUrl: input.wsBaseUrl,
@@ -715,7 +910,7 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
               ),
           clientMetadata: presentation.metadata,
           connectionMethod: "direct",
-        }).pipe(Effect.provideService(HttpClient.HttpClient, httpClient), Effect.result);
+        }).pipe(Effect.provideService(HttpClient.HttpClient, endpointHttpClient), Effect.result);
       let credential = yield* directDpopToken(connection);
       let socket = yield* openSocket(credential);
       // A token the host refuses before its expiry, such as after a clock jump, renews once.
@@ -741,6 +936,9 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
         httpBaseUrl: input.httpBaseUrl,
         socketUrl: socket.success,
         descriptor,
+        ...(input.tlsTrust === undefined ? {} : { tlsTrust: input.tlsTrust }),
+        ...(input.transport === undefined ? {} : { transport: input.transport }),
+        ...(input.service === undefined ? {} : { service: input.service }),
         httpAuthorization: directHttpAuthorization(connection, credential),
       };
     },
@@ -749,15 +947,23 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
   const httpAuthorization = (
     token: TokenStore.RemoteDpopAccessToken,
     httpBaseUrl = token.endpoint.httpBaseUrl,
+    tlsTrust?: DirectTlsTrust,
+    hostKeyFingerprint?: string,
+    transport?: ServerDirectEndpointKind,
+    service?: DirectServiceRoute,
   ): AuthorizedRemoteHttpEnvironment => ({
     environmentId: token.environmentId,
     label: token.label,
     httpBaseUrl,
+    ...(hostKeyFingerprint === undefined ? {} : { hostKeyFingerprint }),
     httpAuthorization: {
       _tag: "Dpop",
       accessToken: token.accessToken,
       expiresAtEpochMs: token.expiresAtEpochMs,
     },
+    ...(tlsTrust === undefined ? {} : { tlsTrust }),
+    ...(transport === undefined ? {} : { transport }),
+    ...(service === undefined ? {} : { service }),
   });
 
   const authorizeDpop = Effect.fn("clientRuntime.connection.remote.authorizeDpop")(function* (
@@ -772,12 +978,29 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
             expectedEnvironmentId: input.expectedEnvironmentId,
             httpBaseUrl: endpoint.httpBaseUrl,
             connectionMethod: "direct",
+            ...(endpoint.expectedHostKeyFingerprint === undefined
+              ? {}
+              : { expectedHostKeyFingerprint: endpoint.expectedHostKeyFingerprint }),
+            ...(endpoint.tlsTrust === undefined ? {} : { tlsTrust: endpoint.tlsTrust }),
+            ...(endpoint.transport === undefined ? {} : { transport: endpoint.transport }),
+            ...(endpoint.service === undefined ? {} : { service: endpoint.service }),
           });
     const authorized = (
       token: TokenStore.RemoteDpopAccessToken,
       socketUrl: string,
       descriptor: ExecutionEnvironmentDescriptor,
-    ) => ({ ...httpAuthorization(token, endpoint?.httpBaseUrl), socketUrl, descriptor });
+    ) => ({
+      ...httpAuthorization(
+        token,
+        endpoint?.httpBaseUrl,
+        endpoint?.tlsTrust,
+        endpoint?.expectedHostKeyFingerprint,
+        endpoint?.transport,
+        endpoint?.service,
+      ),
+      socketUrl,
+      descriptor,
+    });
     // A cached token comes without a descriptor. That read needs no ticket, so
     // it runs beside the ticket request, and a failed ticket abandons it.
     type OpenSocketResult = Result.Result<
@@ -819,6 +1042,12 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
     const request = {
       expectedEnvironmentId: input.expectedEnvironmentId,
       ...(endpoint === undefined ? {} : { directHttpBaseUrl: endpoint.httpBaseUrl }),
+      ...(endpoint?.expectedHostKeyFingerprint === undefined
+        ? {}
+        : { directHostKeyFingerprint: endpoint.expectedHostKeyFingerprint }),
+      ...(endpoint?.tlsTrust === undefined ? {} : { directTlsTrust: endpoint.tlsTrust }),
+      ...(endpoint?.transport === undefined ? {} : { directTransport: endpoint.transport }),
+      ...(endpoint?.service === undefined ? {} : { directService: endpoint.service }),
     };
     let selected = yield* getDpopToken(request);
     if (selected.fromCache) {
@@ -857,16 +1086,19 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
   return RemoteEnvironmentAuthorization.of({
     authorizeBearer,
     // Untraced: it runs on every route and host check.
-    rememberCheckedDescriptor: Effect.fnUntraced(function* (httpBaseUrl, descriptor, keepsItsHost) {
-      if (Option.isNone(descriptor) || !keepsItsHost) {
-        checkedDescriptors.delete(httpBaseUrl);
-        return;
-      }
-      checkedDescriptors.set(httpBaseUrl, {
-        descriptor: descriptor.value,
-        at: yield* Clock.monotonicTimeNanos,
-      });
-    }),
+    rememberCheckedDescriptor: Effect.fnUntraced(
+      function* (httpBaseUrl, descriptor, keepsItsHost, transport, service) {
+        const key = checkedDescriptorKey(httpBaseUrl, transport, service);
+        if (Option.isNone(descriptor) || !keepsItsHost) {
+          checkedDescriptors.delete(key);
+          return;
+        }
+        checkedDescriptors.set(key, {
+          descriptor: descriptor.value,
+          at: yield* Clock.monotonicTimeNanos,
+        });
+      },
+    ),
     authorizeDpop: Effect.fn("environment.authorization")(function (input) {
       return authorizeDpop(input);
     }),
@@ -880,7 +1112,16 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
     // The relay tracer must wrap span creation, not just the token request.
     authorizeDpopHttp: Effect.fnUntraced(function* (input) {
       return yield* getDpopToken(input).pipe(
-        Effect.map(({ token }) => httpAuthorization(token, input.directHttpBaseUrl)),
+        Effect.map(({ token }) =>
+          httpAuthorization(
+            token,
+            input.directHttpBaseUrl,
+            input.directTlsTrust,
+            input.directHostKeyFingerprint,
+            input.directTransport,
+            input.directService,
+          ),
+        ),
         Effect.withSpan("environment.authorization.http"),
         withRelayClientTracing,
       );

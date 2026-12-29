@@ -12,6 +12,7 @@ process.env.EXPO_NO_TYPESCRIPT_SETUP = "1";
 
 const APP_VARIANT = resolveAppVariant(repoEnv.APP_VARIANT);
 const isIosPersonalTeamBuild = repoEnv.T3CODE_IOS_PERSONAL_TEAM === "1";
+const mobileUpdates = resolveMobileUpdates(repoEnv);
 const runtimeVersionPolicy =
   process.env.MOBILE_VERSION_POLICY ??
   (APP_VARIANT === "development" ? "appVersion" : "fingerprint");
@@ -109,6 +110,44 @@ function resolveAppVariant(value: string | undefined): AppVariant {
     default:
       throw new Error("APP_VARIANT must be development, preview, or production.");
   }
+}
+
+interface MobileUpdatesConfig {
+  readonly enabled: boolean;
+  readonly url?: string;
+  readonly projectId?: string;
+  readonly owner?: string;
+}
+
+function resolveMobileUpdates(
+  env: Readonly<Record<string, string | undefined>>,
+): MobileUpdatesConfig {
+  const url = env.T3CODE_MOBILE_UPDATES_URL?.trim() || undefined;
+  const projectId = env.T3CODE_MOBILE_EXPO_PROJECT_ID?.trim() || undefined;
+  const owner = env.T3CODE_MOBILE_EXPO_OWNER?.trim() || undefined;
+  if ((url === undefined) !== (projectId === undefined)) {
+    throw new Error(
+      "T3CODE_MOBILE_UPDATES_URL and T3CODE_MOBILE_EXPO_PROJECT_ID must be configured together.",
+    );
+  }
+  if (url !== undefined) {
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      throw new Error("T3CODE_MOBILE_UPDATES_URL must be a valid HTTPS URL.");
+    }
+    if (parsed.protocol !== "https:" || parsed.username.length > 0 || parsed.password.length > 0) {
+      throw new Error("T3CODE_MOBILE_UPDATES_URL must be a valid HTTPS URL without credentials.");
+    }
+  }
+  const enabled = url !== undefined && env.T3CODE_MOBILE_UPDATES_ENABLED !== "0";
+  return {
+    enabled,
+    ...(enabled && url !== undefined ? { url } : {}),
+    ...(projectId === undefined ? {} : { projectId }),
+    ...(owner === undefined ? {} : { owner }),
+  };
 }
 
 const variant = VARIANT_CONFIG[APP_VARIANT];
@@ -250,8 +289,8 @@ const config: ExpoConfig = {
   icon: variant.assets.appIcon,
   userInterfaceStyle: "automatic",
   updates: {
-    enabled: repoEnv.T3CODE_MOBILE_UPDATES_ENABLED !== "0",
-    url: "https://u.expo.dev/d763fcb8-d37c-41ea-a773-b54a0ab4a454",
+    enabled: mobileUpdates.enabled,
+    ...(mobileUpdates.url === undefined ? {} : { url: mobileUpdates.url }),
     checkAutomatically: "ON_LOAD",
     fallbackToCacheTimeout: 0,
   },
@@ -280,7 +319,8 @@ const config: ExpoConfig = {
         NSAllowsArbitraryLoads: true,
       },
       NSLocalNetworkUsageDescription:
-        "Allow T3 Code to connect to T3 Code servers on your local network or tailnet.",
+        "Allow T3 Code to find and connect to T3 Code servers on your local network, over USB networking, or directly to nearby devices using peer-to-peer Wi-Fi.",
+      NSBonjourServices: ["_t3code._tcp"],
       // Built with the iOS 27 SDK, only view controllers can hide or style the status bar.
       UIViewControllerBasedStatusBarAppearance: true,
       NSPhotoLibraryAddUsageDescription:
@@ -513,11 +553,11 @@ const config: ExpoConfig = {
       tracesToken: repoEnv.EXPO_PUBLIC_OTLP_TRACES_TOKEN ?? null,
     },
     eas: {
-      projectId: "d763fcb8-d37c-41ea-a773-b54a0ab4a454",
+      ...(mobileUpdates.projectId === undefined ? {} : { projectId: mobileUpdates.projectId }),
       observe: { endpointUrl: observeEndpointUrl },
     },
   },
-  owner: "pingdotgg",
+  ...(mobileUpdates.owner === undefined ? {} : { owner: mobileUpdates.owner }),
   experiments: {
     // Metro only runs babel-plugin-react-compiler when this is set; see src/reactCompilerCoverage.test.ts.
     reactCompiler: true,

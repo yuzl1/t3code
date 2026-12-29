@@ -29,7 +29,11 @@ import {
   type PersistedConnectionTarget,
 } from "../src/connection/model.ts";
 import * as ConnectionProfileStore from "../src/connection/profileStore.ts";
-import { connectionRouteId } from "../src/connection/routes.ts";
+import {
+  connectionRouteId,
+  credentialConnectionId,
+  credentialIdForConnection,
+} from "../src/connection/routes.ts";
 import {
   makePullRequestRoutingPermissions,
   PullRequestRoutingPermissions,
@@ -236,13 +240,27 @@ export const makeInMemoryStorage = (): InMemoryStorage => {
                     : [],
                 ),
               );
+              const credentialIds = (target: ConnectionTarget) => {
+                if (target._tag === "SshConnectionTarget") return [target.connectionId];
+                if (target._tag !== "BearerConnectionTarget") return [];
+                const profile = profiles.get(target.connectionId);
+                const canonical = credentialIdForConnection(target.connectionId, profile);
+                const legacy = credentialConnectionId(target.connectionId);
+                return canonical === legacy ? [canonical] : [canonical, legacy];
+              };
+              const retainedCredentialIds = new Set(routes.flatMap(credentialIds));
               for (const prev of prevRoutes) {
                 if (
                   (prev._tag === "BearerConnectionTarget" || prev._tag === "SshConnectionTarget") &&
                   !keptIds.has(prev.connectionId)
                 ) {
+                  const previousCredentialIds = credentialIds(prev);
                   profiles.delete(prev.connectionId);
-                  credentials.delete(prev.connectionId);
+                  for (const credentialId of previousCredentialIds) {
+                    if (!retainedCredentialIds.has(credentialId)) {
+                      credentials.delete(credentialId);
+                    }
+                  }
                 }
               }
               targetsByEnv.set(environmentId, [...routes]);
@@ -256,7 +274,12 @@ export const makeInMemoryStorage = (): InMemoryStorage => {
                   target._tag === "BearerConnectionTarget" ||
                   target._tag === "SshConnectionTarget"
                 ) {
-                  credentials.set(target.connectionId, registration.credential);
+                  credentials.set(
+                    target._tag === "BearerConnectionTarget"
+                      ? credentialIdForConnection(target.connectionId, registration.profile)
+                      : target.connectionId,
+                    registration.credential,
+                  );
                 }
               }
             },
@@ -274,13 +297,27 @@ export const makeInMemoryStorage = (): InMemoryStorage => {
                     : [],
                 ),
               );
+              const credentialIds = (target: ConnectionTarget) => {
+                if (target._tag === "SshConnectionTarget") return [target.connectionId];
+                if (target._tag !== "BearerConnectionTarget") return [];
+                const profile = profiles.get(target.connectionId);
+                const canonical = credentialIdForConnection(target.connectionId, profile);
+                const legacy = credentialConnectionId(target.connectionId);
+                return canonical === legacy ? [canonical] : [canonical, legacy];
+              };
+              const retainedCredentialIds = new Set(routes.flatMap(credentialIds));
               for (const prev of prevRoutes) {
                 if (
                   (prev._tag === "BearerConnectionTarget" || prev._tag === "SshConnectionTarget") &&
                   !keptIds.has(prev.connectionId)
                 ) {
+                  const previousCredentialIds = credentialIds(prev);
                   profiles.delete(prev.connectionId);
-                  credentials.delete(prev.connectionId);
+                  for (const credentialId of previousCredentialIds) {
+                    if (!retainedCredentialIds.has(credentialId)) {
+                      credentials.delete(credentialId);
+                    }
+                  }
                 }
               }
               targetsByEnv.set(environmentId, [...routes]);
@@ -300,8 +337,20 @@ export const makeInMemoryStorage = (): InMemoryStorage => {
             const prevRoutes = targetsByEnv.get(environmentId) ?? [];
             for (const prev of prevRoutes) {
               if (prev._tag === "BearerConnectionTarget" || prev._tag === "SshConnectionTarget") {
+                const previousCredentialIds =
+                  prev._tag === "SshConnectionTarget"
+                    ? [prev.connectionId]
+                    : [
+                        credentialIdForConnection(
+                          prev.connectionId,
+                          profiles.get(prev.connectionId),
+                        ),
+                        credentialConnectionId(prev.connectionId),
+                      ];
                 profiles.delete(prev.connectionId);
-                credentials.delete(prev.connectionId);
+                for (const credentialId of previousCredentialIds) {
+                  credentials.delete(credentialId);
+                }
               }
             }
             targetsByEnv.delete(environmentId);

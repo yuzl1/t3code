@@ -10,6 +10,7 @@ import * as Result from "effect/Result";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { withRelayClientTracing } from "@t3tools/shared/relayTracing";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
 import type * as HttpMethod from "effect/http/HttpMethod";
 
@@ -17,6 +18,7 @@ import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import type { PreparedConnection, PreparedHttpAuthorization } from "../connection/model.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
+import * as DirectTransport from "../platform/directTransport.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
 import {
   executeEnvironmentHttpRequest,
@@ -167,7 +169,14 @@ const executeEnvironmentRequest = Effect.fnUntraced(function* <
 >(input: {
   readonly prepared: Pick<
     PreparedConnection,
-    "environmentId" | "httpBaseUrl" | "httpAuthorization" | "target"
+    | "environmentId"
+    | "httpBaseUrl"
+    | "httpAuthorization"
+    | "target"
+    | "hostKeyFingerprint"
+    | "tlsTrust"
+    | "transport"
+    | "service"
   >;
   readonly signer: Option.Option<ManagedRelay.ManagedRelayDpopSigner["Service"]>;
   readonly remoteAuthorization?: Option.Option<
@@ -232,6 +241,10 @@ const executeEnvironmentRequest = Effect.fnUntraced(function* <
   };
 
   let httpBaseUrl = input.prepared.httpBaseUrl;
+  let hostKeyFingerprint = input.prepared.hostKeyFingerprint;
+  let tlsTrust = input.prepared.tlsTrust;
+  let transport = input.prepared.transport;
+  let service = input.prepared.service;
   let requestInFlight = false;
   const requestUrlFor = (baseUrl: string) =>
     input.url(makeEnvironmentHttpApiUrlBuilder(baseUrl)[input.group]);
@@ -256,6 +269,10 @@ const executeEnvironmentRequest = Effect.fnUntraced(function* <
           });
         const direct = authorization.directConnection;
         if (direct !== undefined) {
+          tlsTrust = direct.tlsTrust ?? tlsTrust;
+          hostKeyFingerprint = direct.hostKeyFingerprint ?? hostKeyFingerprint;
+          transport = direct.transport ?? transport;
+          service = direct.service ?? service;
           authorization = yield* remote.value
             .authorizeDirectDpopHttp(direct, rejectedAccessToken)
             .pipe(Effect.mapError(authFetchError));
@@ -266,19 +283,53 @@ const executeEnvironmentRequest = Effect.fnUntraced(function* <
               ...(rejectedAccessToken === undefined ? {} : { rejectedAccessToken }),
               ...(input.prepared.target._tag === "RelayConnectionTarget"
                 ? {}
-                : { directHttpBaseUrl: httpBaseUrl }),
+                : {
+                    directHttpBaseUrl: httpBaseUrl,
+                    ...(hostKeyFingerprint === undefined
+                      ? {}
+                      : { directHostKeyFingerprint: hostKeyFingerprint }),
+                    ...(tlsTrust === undefined ? {} : { directTlsTrust: tlsTrust }),
+                    ...(transport === undefined ? {} : { directTransport: transport }),
+                    ...(service === undefined ? {} : { directService: service }),
+                  }),
             })
             .pipe(Effect.mapError(authFetchError));
           // A learned direct route keeps its own origin; only the token renews.
           if (input.prepared.target._tag === "RelayConnectionTarget") {
             httpBaseUrl = current.httpBaseUrl;
           }
+          hostKeyFingerprint = current.hostKeyFingerprint ?? hostKeyFingerprint;
+          tlsTrust = current.tlsTrust ?? tlsTrust;
+          transport = current.transport ?? transport;
+          service = current.service ?? service;
           authorization = current.httpAuthorization;
         }
       }
 
       const requestUrl = requestUrlFor(httpBaseUrl);
-      const client = yield* makeEnvironmentHttpApiGroupClient(httpBaseUrl, input.group);
+      const standardHttpClient = yield* HttpClient.HttpClient;
+      const directTransport = yield* DirectTransport.DirectTransport;
+      const directTarget = {
+        httpBaseUrl,
+        ...(hostKeyFingerprint === undefined ? {} : { hostKeyFingerprint }),
+        ...(tlsTrust === undefined ? {} : { tlsTrust }),
+        ...(transport === undefined ? {} : { transport }),
+        ...(service === undefined ? {} : { service }),
+      };
+      const endpointHttpClient = DirectTransport.needsRouteAwareDirectTransport(directTarget)
+        ? yield* directTransport.httpClientFor(directTarget, standardHttpClient).pipe(
+            Effect.mapError(
+              (cause) =>
+                new RemoteEnvironmentAuthFetchError({
+                  ...translatableMessage(msg("Could not authorize the environment request.")),
+                  cause,
+                }),
+            ),
+          )
+        : standardHttpClient;
+      const client = yield* makeEnvironmentHttpApiGroupClient(httpBaseUrl, input.group).pipe(
+        Effect.provideService(HttpClient.HttpClient, endpointHttpClient),
+      );
       const headers = yield* buildEnvironmentAuthHeaders(
         authorization,
         input.method,

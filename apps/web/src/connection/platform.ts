@@ -1,6 +1,7 @@
 import { getMessages, msg } from "gt-react";
 import {
   ClientCapabilities,
+  DirectTransport,
   PlatformConnectionSource,
   Persistence,
 } from "@t3tools/client-runtime/platform";
@@ -13,6 +14,7 @@ import {
   type ConnectionAttemptError,
   ConnectionTransientError,
   Connectivity,
+  DirectDiscoverySource,
   mapRemoteEnvironmentError,
   type PlatformConnectionRegistration,
   PrimaryConnectionRegistration,
@@ -28,6 +30,8 @@ import { AuthStandardClientScopes } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   type DesktopBridge,
+  type DesktopDirectTarget,
+  type DesktopDirectWebSocketEvent,
   type DesktopEnvironmentBootstrap,
   type DesktopSshEnvironmentBootstrap,
   type DesktopSshEnvironmentTarget,
@@ -42,6 +46,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
@@ -932,12 +937,312 @@ const layerEnvironmentOwnedDataCleanup = Layer.succeed(
   }),
 );
 
+class DesktopBridgeCallError extends Schema.TaggedError<DesktopBridgeCallError>()(
+  "DesktopBridgeCallError",
+  { cause: Schema.Defect() },
+) {
+  override get message(): string {
+    return "The desktop bridge call failed.";
+  }
+}
+
+const scanDesktopDirectEnvironments = Effect.fn("desktop.directDiscovery.scan")(function* () {
+  const scan = window.desktopBridge?.scanDirectEnvironments;
+  if (scan === undefined) return [];
+  return yield* Effect.tryPromise({
+    try: () => scan(),
+    catch: (cause) => new DesktopBridgeCallError({ cause }),
+  }).pipe(Effect.orElseSucceed(() => []));
+});
+
+const layerDirectDiscoverySource = Layer.succeed(
+  DirectDiscoverySource.DirectDiscoverySource,
+  DirectDiscoverySource.DirectDiscoverySource.of({
+    scan: Effect.suspend(() => scanDesktopDirectEnvironments()),
+    changes: Stream.mergeAll(
+      [
+        networkPathChanges.pipe(Stream.map(() => undefined)),
+        Stream.callback<void>((queue) =>
+          Effect.acquireRelease(
+            Effect.sync(() => {
+              const notify = () => Queue.offerUnsafe(queue, undefined);
+              const unsubscribeReturn = subscribePageReturn(notify);
+              window.addEventListener("online", notify);
+              window.addEventListener("offline", notify);
+              return () => {
+                unsubscribeReturn();
+                window.removeEventListener("online", notify);
+                window.removeEventListener("offline", notify);
+              };
+            }),
+            (cleanup) => Effect.sync(cleanup),
+          ).pipe(Effect.asVoid),
+        ),
+      ],
+      { concurrency: "unbounded" },
+    ),
+  }),
+);
+
+type DirectBridge = NonNullable<Window["desktopBridge"]>;
+
+function requireDesktopDirectBridge(): DirectBridge | null {
+  const bridge = window.desktopBridge;
+  if (
+    bridge === undefined ||
+    bridge.sendDirectHttp === undefined ||
+    bridge.openDirectWebSocket === undefined ||
+    bridge.sendDirectWebSocket === undefined ||
+    bridge.closeDirectWebSocket === undefined ||
+    bridge.onDirectWebSocketEvent === undefined
+  ) {
+    return null;
+  }
+  return bridge;
+}
+
+function toArrayBuffer(bytes: ArrayBuffer | ArrayBufferView): ArrayBuffer {
+  if (bytes instanceof ArrayBuffer) return bytes.slice(0);
+  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+}
+
+function fromWebSocketData(data: string | Uint8Array | ArrayBuffer): string | ArrayBuffer {
+  return typeof data === "string" ? data : toArrayBuffer(data);
+}
+
+const directWebSocketHandlers = new Map<string, (event: DesktopDirectWebSocketEvent) => void>();
+const pendingDirectWebSocketEvents = new Map<string, Array<DesktopDirectWebSocketEvent>>();
+const MAX_PENDING_BRIDGE_EVENTS_PER_CONNECTION = 128;
+const MAX_PENDING_BRIDGE_CONNECTIONS = 64;
+let directWebSocketEventsBound = false;
+
+function deliverDirectWebSocketEvent(event: DesktopDirectWebSocketEvent): void {
+  const handler = directWebSocketHandlers.get(event.connectionId);
+  if (handler !== undefined) {
+    handler(event);
+    return;
+  }
+  if (pendingDirectWebSocketEvents.size >= MAX_PENDING_BRIDGE_CONNECTIONS) return;
+  const pending = pendingDirectWebSocketEvents.get(event.connectionId) ?? [];
+  if (pending.length >= MAX_PENDING_BRIDGE_EVENTS_PER_CONNECTION) return;
+  pending.push(event);
+  pendingDirectWebSocketEvents.set(event.connectionId, pending);
+}
+
+function bindDirectWebSocketEvents(
+  bridge: DirectBridge,
+  listener: (event: DesktopDirectWebSocketEvent) => void,
+): () => void {
+  const unsubscribe = bridge.onDirectWebSocketEvent?.(listener);
+  return typeof unsubscribe === "function" ? unsubscribe : () => {};
+}
+
+function subscribeDirectWebSocketEvents(bridge: DirectBridge): void {
+  if (directWebSocketEventsBound) return;
+  directWebSocketEventsBound = true;
+  bindDirectWebSocketEvents(bridge, deliverDirectWebSocketEvent);
+}
+
+class DesktopDirectWebSocket implements DirectTransport.NativeDirectWebSocket {
+  readonly #bridge: DirectBridge;
+  readonly #connectionId: Promise<string>;
+  #resolvedConnectionId: string | undefined;
+  #closed = false;
+  #onOpened: (() => void) | undefined;
+  #onMessage: ((data: string | ArrayBuffer) => void) | undefined;
+  #onError: ((message: string) => void) | undefined;
+  #onClosed: (() => void) | undefined;
+
+  constructor(
+    bridge: DirectBridge,
+    url: string,
+    headers: Readonly<Record<string, string>>,
+    target: DesktopDirectTarget,
+  ) {
+    this.#bridge = bridge;
+    subscribeDirectWebSocketEvents(bridge);
+    this.#connectionId = bridge.openDirectWebSocket!({ url, headers, target }).then((id) => {
+      this.#resolvedConnectionId = id;
+      if (this.#closed) {
+        void bridge.closeDirectWebSocket?.(id).catch(() => {});
+        return id;
+      }
+      const pending = pendingDirectWebSocketEvents.get(id);
+      pendingDirectWebSocketEvents.delete(id);
+      directWebSocketHandlers.set(id, (event) => this.#handleEvent(event));
+      for (const event of pending ?? []) this.#handleEvent(event);
+      return id;
+    });
+    this.#connectionId.catch((cause) => {
+      this.#onError?.(cause instanceof Error ? cause.message : String(cause));
+      this.#onClosed?.();
+    });
+  }
+
+  send(data: string | ArrayBuffer): Promise<void> {
+    if (this.#closed) return Promise.reject(new Error("WebSocket is closed."));
+    return this.#connectionId.then((id) =>
+      this.#bridge.sendDirectWebSocket!(id, typeof data === "string" ? data : new Uint8Array(data)),
+    );
+  }
+
+  close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    void this.#connectionId
+      .then((id) => {
+        directWebSocketHandlers.delete(id);
+        pendingDirectWebSocketEvents.delete(id);
+        return this.#bridge.closeDirectWebSocket?.(id);
+      })
+      .catch(() => {});
+  }
+
+  setOnOpened(listener: (() => void) | undefined): void {
+    this.#onOpened = listener;
+  }
+
+  setOnMessage(listener: ((data: string | ArrayBuffer) => void) | undefined): void {
+    this.#onMessage = listener;
+  }
+
+  setOnError(listener: ((message: string) => void) | undefined): void {
+    this.#onError = listener;
+  }
+
+  setOnClosed(listener: (() => void) | undefined): void {
+    this.#onClosed = listener;
+    if (this.#closed) listener?.();
+  }
+
+  #handleEvent(event: DesktopDirectWebSocketEvent): void {
+    if (this.#closed) return;
+    switch (event.type) {
+      case "open":
+        this.#onOpened?.();
+        break;
+      case "message":
+        this.#onMessage?.(fromWebSocketData(event.data));
+        break;
+      case "error":
+        this.#onError?.(event.message);
+        break;
+      case "close":
+        this.#closed = true;
+        if (this.#resolvedConnectionId !== undefined) {
+          directWebSocketHandlers.delete(this.#resolvedConnectionId);
+        }
+        this.#onClosed?.();
+        break;
+    }
+  }
+}
+
+function toDesktopDirectTarget(target: DirectTransport.DirectTransportTarget): DesktopDirectTarget {
+  const service = target.service;
+  return {
+    httpBaseUrl: target.httpBaseUrl,
+    ...(target.hostKeyFingerprint === undefined
+      ? {}
+      : { hostKeyFingerprint: target.hostKeyFingerprint }),
+    ...(target.tlsTrust === undefined ? {} : { tlsTrust: target.tlsTrust }),
+    ...(target.transport === undefined ? {} : { transport: target.transport }),
+    ...(service === undefined
+      ? {}
+      : {
+          service: {
+            ...(service.serviceName === undefined ? {} : { serviceName: service.serviceName }),
+            ...(service.serviceType === undefined ? {} : { serviceType: service.serviceType }),
+            ...(service.serviceDomain === undefined
+              ? {}
+              : { serviceDomain: service.serviceDomain }),
+            ...(service.serviceInterface === undefined
+              ? {}
+              : { serviceInterface: service.serviceInterface }),
+            ...(service.connectAddress === undefined
+              ? {}
+              : { connectAddress: service.connectAddress }),
+          },
+        }),
+  };
+}
+
+function makeDesktopDirectWebSocketFactory(bridge: DirectBridge) {
+  return (
+    url: string,
+    headers: Readonly<Record<string, string>>,
+    target: DirectTransport.DirectTransportTarget,
+  ): DirectTransport.NativeDirectWebSocket =>
+    new DesktopDirectWebSocket(bridge, url, headers, toDesktopDirectTarget(target));
+}
+
+function sendDesktopDirectHttp(
+  bridge: DirectBridge,
+  request: DirectTransport.NativeDirectHttpRequest,
+): Promise<DirectTransport.NativeDirectHttpResponse> {
+  return bridge.sendDirectHttp!({
+    url: request.url,
+    method: request.method,
+    headers: request.headers,
+    body: new Uint8Array(request.body),
+    target: toDesktopDirectTarget(request.target),
+  }).then((response) => ({
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+    body: toArrayBuffer(response.body),
+    url: response.url,
+  }));
+}
+
+const directTransportHttpClientFor = Effect.fn("desktop.directTransport.httpClientFor")(function* (
+  target: DirectTransport.DirectTransportTarget,
+  standard: DirectTransport.StandardHttpClient,
+) {
+  if (!DirectTransport.needsRouteAwareDirectTransport(target)) return standard;
+  const bridge = requireDesktopDirectBridge();
+  if (bridge === null) {
+    return yield* DirectTransport.directTransportUnsupported();
+  }
+  return yield* DirectTransport.makeNativeDirectHttpClient(
+    (request) => sendDesktopDirectHttp(bridge, request),
+    target,
+  );
+});
+
+const directTransportWebSocketConstructorFor = Effect.fn(
+  "desktop.directTransport.webSocketConstructorFor",
+)(function* (
+  target: DirectTransport.DirectTransportTarget,
+  standard: DirectTransport.StandardWebSocketConstructor,
+) {
+  if (!DirectTransport.needsRouteAwareDirectTransport(target)) return standard;
+  const bridge = requireDesktopDirectBridge();
+  if (bridge === null) {
+    return yield* DirectTransport.directTransportUnsupported();
+  }
+  return DirectTransport.makeNativeDirectWebSocketConstructor(
+    makeDesktopDirectWebSocketFactory(bridge),
+    target,
+  );
+});
+
+const layerDirectTransport = Layer.succeed(
+  DirectTransport.DirectTransport,
+  DirectTransport.DirectTransport.of({
+    httpClientFor: directTransportHttpClientFor,
+    webSocketConstructorFor: directTransportWebSocketConstructorFor,
+  }),
+);
+
 type ConnectionPlatformLayerSource =
   | typeof ConnectionStorage.layer
   | typeof layerConnectivity
   | typeof layerWakeups
   | typeof layerCapabilities
   | typeof layerPlatformConnectionSource
+  | typeof layerDirectDiscoverySource
+  | typeof layerDirectTransport
   | typeof layerEnvironmentOwnedDataCleanup;
 
 export const layer: Layer.Layer<
@@ -950,5 +1255,7 @@ export const layer: Layer.Layer<
   layerWakeups,
   layerCapabilities,
   layerPlatformConnectionSource,
+  layerDirectDiscoverySource,
+  layerDirectTransport,
   layerEnvironmentOwnedDataCleanup,
 );

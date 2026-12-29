@@ -1542,6 +1542,39 @@ export function codexMcpToolApprovalKey(approval: CodexMcpToolApproval): string 
   return JSON.stringify([approval.projectId, approval.instanceId, approval.server, approval.tool]);
 }
 
+export const REMOTE_ACCESS_ADDRESS_MAX_LENGTH = 2048;
+
+/**
+ * Returns the canonical HTTPS origin for a user-supplied Remote Access address, or null when it
+ * carries credentials, a path, query, fragment, or another scheme.
+ */
+export function normalizeRemoteAccessAddress(value: string): string | null {
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > REMOTE_ACCESS_ADDRESS_MAX_LENGTH) return null;
+  try {
+    const url = new URL(trimmed);
+    if (
+      url.protocol !== "https:" ||
+      url.hostname.length === 0 ||
+      url.username.length > 0 ||
+      url.password.length > 0 ||
+      url.pathname !== "/" ||
+      url.search.length > 0 ||
+      url.hash.length > 0
+    ) {
+      return null;
+    }
+    return `${url.protocol}//${url.host}/`;
+  } catch {
+    return null;
+  }
+}
+
+export const RemoteAccessAddress = TrimmedNonEmptyString.check(
+  Schema.isMaxLength(REMOTE_ACCESS_ADDRESS_MAX_LENGTH),
+  Schema.makeFilter((value) => normalizeRemoteAccessAddress(value) !== null),
+);
+
 export const ServerSettings = Schema.Struct({
   // Null means unmigrated; empty is authoritative and must not resurrect cleared preferences.
   favorites: Schema.NullOr(ModelFavorites).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
@@ -1584,6 +1617,15 @@ export const ServerSettings = Schema.Struct({
   requireConnectDeviceApproval: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(false)),
   ),
+  /**
+   * Publish user-supplied reachable addresses (Tailscale IP, port forwarding, ...) to paired
+   * clients. Off by default; this server never punches holes, relays, or discovers public IPs.
+   */
+  remoteAccessEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** HTTPS origins the user knows reach this server from another network. */
+  remoteAccessAddresses: Schema.Array(RemoteAccessAddress)
+    .check(Schema.isMaxLength(16))
+    .pipe(Schema.withDecodingDefault(Effect.succeed([]))),
 
   enableAgentBrowserAccess: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /** Lets clients reach this machine's loopback ports over `/api/preview/tunnel`. */
@@ -2398,6 +2440,10 @@ export const ServerSettingsPatch = Schema.Struct({
   continueThreadsAfterServerUpdate: Schema.optionalKey(Schema.Boolean),
   keepAwakeWhileAgentsWork: Schema.optionalKey(Schema.Boolean),
   requireConnectDeviceApproval: Schema.optionalKey(Schema.Boolean),
+  remoteAccessEnabled: Schema.optionalKey(Schema.Boolean),
+  remoteAccessAddresses: Schema.optionalKey(
+    Schema.Array(RemoteAccessAddress).check(Schema.isMaxLength(16)),
+  ),
   enableAgentBrowserAccess: Schema.optionalKey(Schema.Boolean),
   enablePreviewTunnel: Schema.optionalKey(Schema.Boolean),
   cloudSpeechCredentials: Schema.optionalKey(
@@ -2608,7 +2654,12 @@ export function requiredScopesForServerSettingsPatch(
   let changesAccess = false;
   for (const [key, value] of Object.entries(patch)) {
     if (value === undefined) continue;
-    if (key === "requireConnectDeviceApproval" || key === "enablePreviewTunnel") {
+    if (
+      key === "requireConnectDeviceApproval" ||
+      key === "enablePreviewTunnel" ||
+      key === "remoteAccessEnabled" ||
+      key === "remoteAccessAddresses"
+    ) {
       changesAccess = true;
     } else if (
       key === "providers" ||

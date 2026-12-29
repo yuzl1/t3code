@@ -32,6 +32,7 @@ import {
   resolveMacWebAuthnEntitlements,
   resolveMacPasskeySigningConfiguration,
   resolveMergedStageDependencies,
+  resolveGitHubPublishConfig,
   StagePackageMutationOutsideStageError,
   stageWindowsServerDist,
   stageWslRuntimeArchive,
@@ -362,6 +363,45 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       Effect.provide(
         ConfigProvider.layer(
           ConfigProvider.fromEnv({ env: { GITHUB_REPOSITORY: "pingdotgg/t3code" } }),
+        ),
+      ),
+    ),
+  );
+
+  it.effect("uses the fork update repository for stable macOS builds", () =>
+    Effect.gen(function* () {
+      const publishConfig = yield* resolveGitHubPublishConfig("latest");
+      assert.deepStrictEqual(publishConfig, {
+        provider: "github",
+        owner: "yuzl1",
+        repo: "t3code",
+        releaseType: "release",
+      });
+
+      const buildConfig = yield* createBuildConfig(
+        "mac",
+        "dmg",
+        "0.1.19",
+        false,
+        false,
+        undefined,
+        undefined,
+      );
+      assert.deepStrictEqual(buildConfig.publish, [publishConfig]);
+      assert.equal(
+        (buildConfig.electronFuses as { resetAdHocDarwinSignature: boolean })
+          .resetAdHocDarwinSignature,
+        true,
+      );
+    }).pipe(
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromEnv({
+            env: {
+              GITHUB_REPOSITORY: "pingdotgg/t3code",
+              T3CODE_DESKTOP_UPDATE_REPOSITORY: "yuzl1/t3code",
+            },
+          }),
         ),
       ),
     ),

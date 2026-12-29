@@ -60,6 +60,7 @@ import * as DesktopUpdates from "../updates/DesktopUpdates.ts";
 import * as DesktopApplicationMenu from "../window/DesktopApplicationMenu.ts";
 import * as DesktopWindow from "../window/DesktopWindow.ts";
 import * as DesktopWslBackend from "../wsl/DesktopWslBackend.ts";
+import * as DirectTransportBridge from "../direct/DirectTransportBridge.ts";
 
 import * as BrowserImport from "../preview/BrowserImport/BrowserImport.ts";
 import * as DesktopBackendConfiguration from "../backend/DesktopBackendConfiguration.ts";
@@ -250,6 +251,20 @@ const runStubbedDesktop = (stub: StubbedDesktop) =>
           Layer.mock(DesktopManagedPolicy.DesktopManagedPolicy, {}),
           Layer.succeed(DesktopPrimaryPaste.DesktopPrimaryPaste, { enabled: true }),
           Layer.succeed(DesktopClockFormat.DesktopClockFormat, { hourCycle: undefined }),
+          Layer.succeed(DirectTransportBridge.DirectTransportBridge, {
+            sendHttp: () => Promise.reject(new Error("unexpected direct HTTP request")),
+            openWebSocket: () => {
+              throw new Error("unexpected direct WebSocket request");
+            },
+            sendWebSocket: () => {
+              throw new Error("unexpected direct WebSocket request");
+            },
+            closeWebSocket: () => {
+              throw new Error("unexpected direct WebSocket request");
+            },
+            clearOwner: () => {},
+            dispose: () => {},
+          }),
           Layer.mock(DesktopSshEnvironment.DesktopSshEnvironment, {}),
           Layer.mock(DesktopSshPasswordPrompts.DesktopSshPasswordPrompts, {}),
           Layer.mock(DesktopTelemetryPublisher.DesktopTelemetryPublisher, {}),

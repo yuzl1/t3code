@@ -1,13 +1,15 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
-import { ChevronsLeftRightEllipsisIcon, PlusIcon, TerminalIcon } from "lucide-react";
+import { ChevronsLeftRightEllipsisIcon, PlusIcon, RadioIcon, TerminalIcon } from "lucide-react";
 import { useAtomValue } from "@effect/atom-react";
 import { type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from "react";
-import { T, useGT, useMessages, Var } from "gt-react";
+import { type M, mSource, msg, T, useGT, useMessages, Var } from "gt-react";
 import type { DesktopDiscoveredSshHost, DesktopSshEnvironmentTarget } from "@t3tools/contracts/ipc";
 import {
   RelayConnectionRegistration,
   RelayConnectionTarget,
+  parseDiscoveredEnvironmentService,
+  type DiscoveredEnvironmentService,
 } from "@t3tools/client-runtime/connection";
 import {
   isAtomCommandInterrupted,
@@ -39,6 +41,7 @@ import {
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { Alert, AlertDescription } from "../ui/alert";
 import { Button } from "../ui/button";
+import { Spinner } from "../ui/spinner";
 import { AnimatedHeight } from "../AnimatedHeight";
 import { environmentCatalog } from "~/connection/catalog";
 import {
@@ -66,7 +69,24 @@ import {
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
 const SSH_PROTOCOL_NAME = "SSH";
+const DIRECT_DISCOVERY_REFRESH_MS = 4_000;
 const EMPTY_DISCOVERED_SSH_HOSTS: ReadonlyArray<DesktopDiscoveredSshHost> = [];
+const EMPTY_DISCOVERED_DIRECT_ENVIRONMENTS: ReadonlyArray<DiscoveredEnvironmentService> = [];
+const directEnvironmentKey = (environment: DiscoveredEnvironmentService) =>
+  `${environment.environmentId}:${environment.httpBaseUrl}:${environment.transport}`;
+const directTransportLabel = (
+  transport: DiscoveredEnvironmentService["transport"],
+  resolve: M = mSource,
+) => {
+  switch (transport) {
+    case "lan":
+      return "LAN";
+    case "usb":
+      return "USB";
+    case "awdl":
+      return resolve(msg("Direct"));
+  }
+};
 // known_hosts can list one host on several ports. Its own bracketed form keeps an IPv6
 // host's port separate from the address; no portless known_hosts entry has that form.
 const sshHostSuggestionValue = (target: DesktopDiscoveredSshHost) =>
@@ -119,17 +139,73 @@ export function AddEnvironmentDialog({
     }
     return keys;
   })();
-  const [savedBackendMode, setSavedBackendMode] = useState<"remote" | "ssh">("remote");
+  const [savedBackendMode, setSavedBackendMode] = useState<"remote" | "ssh" | "direct">("remote");
   const [savedBackendHost, setSavedBackendHost] = useState(prefill?.host ?? "");
   const [savedBackendPairingCode, setSavedBackendPairingCode] = useState("");
   const [savedBackendSshHost, setSavedBackendSshHost] = useState("");
   const [savedBackendSshUsername, setSavedBackendSshUsername] = useState("");
   const [savedBackendSshPort, setSavedBackendSshPort] = useState("");
+  const [directEnvironments, setDirectEnvironments] = useState<
+    ReadonlyArray<DiscoveredEnvironmentService>
+  >(EMPTY_DISCOVERED_DIRECT_ENVIRONMENTS);
+  const [selectedDirectEnvironmentKey, setSelectedDirectEnvironmentKey] = useState<string | null>(
+    null,
+  );
+  const [isScanningDirectEnvironments, setIsScanningDirectEnvironments] = useState(false);
+  const [directScanError, setDirectScanError] = useState<string | null>(null);
   const [sshHostSuggestionsOpen, setSshHostSuggestionsOpen] = useState(false);
   const highlightedSshHostRef = useRef<DesktopDiscoveredSshHost | undefined>(undefined);
   const [isAddingSavedBackend, setIsAddingSavedBackend] = useState(false);
   const savedBackendSessionRef = useRef(0);
   const isSshDiscoveryActive = desktopBridge !== undefined && open && savedBackendMode === "ssh";
+  const scanDirectEnvironments = desktopBridge?.scanDirectEnvironments;
+  const expectedDirectEnvironmentId = (routeTarget ?? prefill)?.environmentId ?? null;
+  const isDirectDiscoveryActive =
+    open && savedBackendMode === "direct" && scanDirectEnvironments !== undefined;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- polls the native Bonjour browser while the nearby-device picker is open
+  useEffect(() => {
+    if (!isDirectDiscoveryActive) return;
+    let cancelled = false;
+    const scan = () => {
+      setIsScanningDirectEnvironments(true);
+      const finish = () => {
+        if (!cancelled) setIsScanningDirectEnvironments(false);
+      };
+      Promise.resolve()
+        .then(() => scanDirectEnvironments())
+        .then(
+          (discovered) => {
+            if (cancelled) return;
+            setDirectEnvironments(
+              discovered.flatMap((service) => {
+                const parsed = parseDiscoveredEnvironmentService(service);
+                return parsed === null ||
+                  (expectedDirectEnvironmentId !== null &&
+                    parsed.environmentId !== expectedDirectEnvironmentId)
+                  ? []
+                  : [parsed];
+              }),
+            );
+            setDirectScanError(null);
+          },
+          (cause: unknown) => {
+            if (cancelled) return;
+            setDirectScanError(
+              cause instanceof Error
+                ? (thrownErrorMessage(cause, m) ?? cause.message)
+                : gt`Could not scan for nearby devices.`,
+            );
+          },
+        )
+        .then(finish);
+    };
+    scan();
+    const timer = window.setInterval(() => void scan(), DIRECT_DISCOVERY_REFRESH_MS);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [expectedDirectEnvironmentId, gt, isDirectDiscoveryActive, m, scanDirectEnvironments]);
   const desktopSshHosts = useEnvironmentQuery(
     isSshDiscoveryActive ? desktopSshHostsStateAtom : null,
     useMessages(),
@@ -167,8 +243,68 @@ export function AddEnvironmentDialog({
       setSavedBackendSshHost("");
       setSavedBackendSshUsername("");
       setSavedBackendSshPort("");
+      setDirectEnvironments(EMPTY_DISCOVERED_DIRECT_ENVIRONMENTS);
+      setSelectedDirectEnvironmentKey(null);
+      setDirectScanError(null);
     }
     onOpenChange(nextOpen);
+  };
+  const selectedDirectEnvironment =
+    directEnvironments.find(
+      (environment) => directEnvironmentKey(environment) === selectedDirectEnvironmentKey,
+    ) ?? null;
+  const handleAddDirectEnvironment = async () => {
+    if (selectedDirectEnvironment === null || savedBackendPairingCode.trim().length === 0) return;
+    const session = savedBackendSessionRef.current;
+    setIsAddingSavedBackend(true);
+    onErrorChange(null);
+    const expected = routeTarget ?? prefill;
+    const result = await connectPairing({
+      host: selectedDirectEnvironment.httpBaseUrl,
+      pairingCode: savedBackendPairingCode.trim(),
+      tlsTrust: "pinned-host",
+      transport: selectedDirectEnvironment.transport,
+      expectedHostKeyFingerprint: selectedDirectEnvironment.hostKeyFingerprint,
+      ...(expected ? { expectedEnvironmentId: expected.environmentId } : {}),
+    });
+    if (result._tag === "Failure") {
+      if (session === savedBackendSessionRef.current && !isAtomCommandInterrupted(result)) {
+        const error = squashAtomCommandFailure(result);
+        const message =
+          error instanceof Error
+            ? (thrownErrorMessage(error, m) ?? error.message)
+            : gt`Failed to add backend.`;
+        onErrorChange(message);
+        toastManager.add(
+          stackedThreadToast({
+            type: "error",
+            title: gt`Could not add backend`,
+            description: message,
+          }),
+        );
+      }
+      setIsAddingSavedBackend(false);
+      return;
+    }
+    if (session !== savedBackendSessionRef.current) {
+      setIsAddingSavedBackend(false);
+      return;
+    }
+    handleOpenChange(false);
+    toastManager.add(
+      routeTarget
+        ? {
+            type: "success",
+            title: gt`Route added`,
+            description: gt`${{ environment: routeTarget.label }} now has another way to connect.`,
+          }
+        : {
+            type: "success",
+            title: gt`Backend added`,
+            description: gt`The environment is saved and will reconnect on app startup.`,
+          },
+    );
+    setIsAddingSavedBackend(false);
   };
   const connectSavedBackendSshTarget = async (target: DesktopSshEnvironmentTarget) => {
     const session = savedBackendSessionRef.current;
@@ -383,7 +519,7 @@ export function AddEnvironmentDialog({
     setSavedBackendHost(value);
   };
   const renderConnectionModeCard = (input: {
-    readonly mode: "remote" | "ssh";
+    readonly mode: "remote" | "ssh" | "direct";
     readonly title: string;
     readonly description: string;
     readonly icon?: ReactNode;
@@ -524,6 +660,89 @@ export function AddEnvironmentDialog({
         className="w-full"
         disabled={isAddingSavedBackend}
         onClick={() => void handleAddSavedBackend()}
+      >
+        <PlusIcon className="size-3.5" />
+        {isAddingSavedBackend ? gt`Adding…` : routeTarget ? gt`Add route` : gt`Add environment`}
+      </Button>
+    </div>
+  );
+  const renderDirectModeBody = () => (
+    <div className="space-y-4">
+      <div className="flex items-center justify-between gap-3">
+        <p className="text-xs text-muted-foreground">
+          <T>Nearby Macs on this network, over USB, or using direct Wi-Fi.</T>
+        </p>
+        {isScanningDirectEnvironments ? <Spinner size="sm" /> : null}
+      </div>
+      {directEnvironments.length > 0 ? (
+        <div className="max-h-64 space-y-2 overflow-y-auto rounded-lg border border-border/60 p-2">
+          {directEnvironments.map((environment) => {
+            const key = directEnvironmentKey(environment);
+            const selected = selectedDirectEnvironmentKey === key;
+            return (
+              <button
+                key={key}
+                type="button"
+                aria-pressed={selected}
+                disabled={isAddingSavedBackend}
+                className={cn(
+                  "flex w-full items-center gap-3 rounded-md border px-3 py-2 text-left",
+                  selected
+                    ? "border-primary/50 bg-primary/5"
+                    : "border-transparent hover:bg-muted/50",
+                )}
+                onClick={() => setSelectedDirectEnvironmentKey(key)}
+              >
+                <span className="flex size-8 shrink-0 items-center justify-center rounded-md border border-border/70 bg-background text-muted-foreground">
+                  <RadioIcon aria-hidden className="size-4" />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-sm font-medium">{environment.name}</span>
+                  <span className="block truncate text-xs text-muted-foreground">
+                    {environment.host}:{environment.port}
+                  </span>
+                </span>
+                <span className="shrink-0 rounded-full border border-border/70 px-2 py-0.5 text-2xs text-muted-foreground">
+                  {directTransportLabel(environment.transport, m)}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="rounded-lg border border-dashed border-border/70 px-4 py-6 text-center text-sm text-muted-foreground">
+          {isScanningDirectEnvironments
+            ? gt`Looking for nearby devices…`
+            : gt`No nearby devices found yet.`}
+        </div>
+      )}
+      <label className="block">
+        <span className="mb-1.5 block text-xs font-medium text-foreground">
+          <T>Pairing code</T>
+        </span>
+        <Input
+          data-broadcast-field
+          value={savedBackendPairingCode}
+          onChange={(event) => setSavedBackendPairingCode(event.target.value)}
+          placeholder={gt`PAIRCODE`}
+          disabled={isAddingSavedBackend}
+          spellCheck={false}
+        />
+      </label>
+      {directScanError || error ? (
+        <Alert variant="error">
+          <AlertDescription>{error ?? directScanError}</AlertDescription>
+        </Alert>
+      ) : null}
+      <Button
+        variant="outline"
+        className="w-full"
+        disabled={
+          isAddingSavedBackend ||
+          selectedDirectEnvironment === null ||
+          savedBackendPairingCode.trim().length === 0
+        }
+        onClick={() => void handleAddDirectEnvironment()}
       >
         <PlusIcon className="size-3.5" />
         {isAddingSavedBackend ? gt`Adding…` : routeTarget ? gt`Add route` : gt`Add environment`}
@@ -703,7 +922,12 @@ export function AddEnvironmentDialog({
         </DialogHeader>
         <DialogPanel>
           <div className="space-y-4">
-            <div className="grid gap-3 sm:grid-cols-2">
+            <div
+              className={cn(
+                "grid gap-3",
+                desktopBridge?.scanDirectEnvironments ? "sm:grid-cols-3" : "sm:grid-cols-2",
+              )}
+            >
               {renderConnectionModeCard({
                 mode: "remote",
                 title: gt`Remote link`,
@@ -718,9 +942,21 @@ export function AddEnvironmentDialog({
                     icon: <TerminalIcon aria-hidden className="size-4" />,
                   })
                 : null}
+              {desktopBridge?.scanDirectEnvironments
+                ? renderConnectionModeCard({
+                    mode: "direct",
+                    title: gt`Nearby`,
+                    description: gt`Discover over LAN, USB, or direct Wi-Fi.`,
+                    icon: <RadioIcon aria-hidden className="size-4" />,
+                  })
+                : null}
             </div>
             <AnimatedHeight>
-              {savedBackendMode === "ssh" ? renderSshFields() : renderRemoteModeBody()}
+              {savedBackendMode === "ssh"
+                ? renderSshFields()
+                : savedBackendMode === "direct"
+                  ? renderDirectModeBody()
+                  : renderRemoteModeBody()}
             </AnimatedHeight>
           </div>
         </DialogPanel>

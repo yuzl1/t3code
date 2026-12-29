@@ -31,6 +31,72 @@ final class HybridT3Platform: HybridT3PlatformSpec {
     }
   }
 
+  func scanDirectEnvironments() throws -> any Promise<[ScannedDirectEnvironment]> {
+    return .async {
+      let services = await T3DirectDiscovery.scan()
+      return services.map { service in
+        let txtData = (try? JSONSerialization.data(withJSONObject: service.txt, options: [])) ?? Data("{}".utf8)
+        return ScannedDirectEnvironment(
+          name: service.name,
+          serviceType: service.serviceType,
+          serviceDomain: service.serviceDomain,
+          serviceInterface: service.serviceInterface,
+          connectAddress: service.connectAddress,
+          host: service.host,
+          port: Double(service.port),
+          txtJson: String(decoding: txtData, as: UTF8.self),
+          transport: service.transport
+        )
+      }
+    }
+  }
+
+  func sendDirectHttp(
+    request: DirectHttpRequest,
+    body: ArrayBuffer
+  ) throws -> any Promise<DirectHttpResponse> {
+    let requestBody = body.toData(copyIfNeeded: true)
+    let headers: [String: String]
+    if request.headersJson.isEmpty {
+      headers = [:]
+    } else if let data = request.headersJson.data(using: .utf8),
+      let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    {
+      headers = object.compactMapValues { $0 as? String }
+    } else {
+      throw RuntimeError("Invalid direct HTTP headers JSON")
+    }
+    let route = T3DirectRoute(
+      hostKeyFingerprint: request.hostKeyFingerprint,
+      tlsTrust: request.tlsTrust,
+      transport: request.transport,
+      serviceName: request.serviceName,
+      serviceType: request.serviceType,
+      serviceDomain: request.serviceDomain,
+      serviceInterface: request.serviceInterface,
+      connectAddress: request.connectAddress
+    )
+    let nativeRequest = T3DirectHTTPRequest(
+      url: request.url,
+      method: request.method,
+      headers: headers,
+      body: requestBody,
+      route: route
+    )
+    return .async {
+      let response = try await T3DirectTransport.sendHTTP(nativeRequest)
+      let responseHeaders = try JSONSerialization.data(
+        withJSONObject: response.headers, options: [])
+      return DirectHttpResponse(
+        status: Double(response.status),
+        statusText: response.statusText,
+        headersJson: String(decoding: responseHeaders, as: UTF8.self),
+        body: try ArrayBuffer.copy(data: response.body),
+        url: response.url
+      )
+    }
+  }
+
   func getAppState() throws -> String { DeviceSignals.shared.appState }
 
   func getLastBackgroundDurationMs() throws -> Double? {

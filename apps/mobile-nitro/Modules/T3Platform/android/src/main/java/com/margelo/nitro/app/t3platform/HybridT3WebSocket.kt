@@ -17,6 +17,7 @@ import okio.ByteString.Companion.toByteString
 class HybridT3WebSocket private constructor(
   url: String,
   headers: Map<String, String>,
+  targetJson: String,
 ) : HybridT3WebSocketSpec() {
   private val lock = Any()
   private var isOpened = false
@@ -28,7 +29,8 @@ class HybridT3WebSocket private constructor(
   private var onClosed: Callback<() -> Unit>? = null
   private val pendingMessages = ArrayDeque<PendingMessage>()
   private var pendingByteCount = 0
-  private val socket: WebSocket
+  private var socket: WebSocket? = null
+  private var directSocket: T3DirectWebSocket? = null
 
   private sealed interface PendingMessage {
     val byteCount: Int
@@ -41,51 +43,100 @@ class HybridT3WebSocket private constructor(
   }
 
   init {
-    val normalized = when {
-      url.startsWith("ws://", ignoreCase = true) -> "http://" + url.substring(5)
-      url.startsWith("wss://", ignoreCase = true) -> "https://" + url.substring(6)
-      else -> throw IllegalArgumentException("Invalid WebSocket URL: $url")
+    val route = T3DirectRoute.parse(targetJson)
+    if (route.requiresRouteAwareTransport) {
+      val direct = T3DirectWebSocket(
+        url,
+        headers,
+        route,
+        object : T3DirectWebSocketListener {
+          override fun onOpen() {
+            handleOpen()
+          }
+
+          override fun onText(text: String) {
+            handleMessage(PendingMessage.Text(text))
+          }
+
+          override fun onBinary(data: ByteArray) {
+            handleMessage(PendingMessage.Binary(data))
+          }
+
+          override fun onFailure(message: String) {
+            finish(message, cancelSocket = false)
+          }
+
+          override fun onClosed(code: Int, reason: String) {
+            val failure =
+              if (code == 1000 || code == 1001) null
+              else reason.ifEmpty { "WebSocket closed ($code)" }
+            finish(failure, cancelSocket = false)
+          }
+        },
+      )
+      directSocket = direct
+      direct.start()
+    } else {
+      val normalized = when {
+        url.startsWith("ws://", ignoreCase = true) -> "http://" + url.substring(5)
+        url.startsWith("wss://", ignoreCase = true) -> "https://" + url.substring(6)
+        else -> throw IllegalArgumentException("Invalid WebSocket URL: $url")
+      }
+      val requestBuilder = Request.Builder().url(normalized)
+      for ((name, value) in headers) {
+        requestBuilder.header(name, value)
+      }
+      socket = sharedClient.newWebSocket(
+        requestBuilder.build(),
+        object : WebSocketListener() {
+          override fun onOpen(webSocket: WebSocket, response: Response) {
+            handleOpen()
+          }
+
+          override fun onMessage(webSocket: WebSocket, text: String) {
+            handleMessage(PendingMessage.Text(text))
+          }
+
+          override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+            handleMessage(PendingMessage.Binary(bytes.toByteArray()))
+          }
+
+          override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            webSocket.close(1000, null)
+          }
+
+          override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            val failure = if (code == 1000 || code == 1001) null else reason.ifEmpty { "WebSocket closed ($code)" }
+            finish(failure, cancelSocket = false)
+          }
+
+          override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            val message = t.message ?: response?.message ?: t.javaClass.simpleName
+            finish(message, cancelSocket = false)
+          }
+        },
+      )
     }
-    val requestBuilder = Request.Builder().url(normalized)
-    for ((name, value) in headers) {
-      requestBuilder.header(name, value)
-    }
-    socket = sharedClient.newWebSocket(
-      requestBuilder.build(),
-      object : WebSocketListener() {
-        override fun onOpen(webSocket: WebSocket, response: Response) {
-          handleOpen()
-        }
-
-        override fun onMessage(webSocket: WebSocket, text: String) {
-          handleMessage(PendingMessage.Text(text))
-        }
-
-        override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-          handleMessage(PendingMessage.Binary(bytes.toByteArray()))
-        }
-
-        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-          webSocket.close(1000, null)
-        }
-
-        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-          val failure = if (code == 1000 || code == 1001) null else reason.ifEmpty { "WebSocket closed ($code)" }
-          finish(failure, cancelSocket = false)
-        }
-
-        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-          val message = t.message ?: response?.message ?: t.javaClass.simpleName
-          finish(message, cancelSocket = false)
-        }
-      },
-    )
   }
 
   override fun send(data: Variant_ArrayBuffer_String): Promise<Unit> {
+    val direct = directSocket
+    if (direct != null) {
+      val sent = when (data) {
+        is Variant_ArrayBuffer_String.First -> direct.sendBinary(data.value.toByteArray())
+        is Variant_ArrayBuffer_String.Second -> direct.sendText(data.value)
+      }
+      return if (sent) Promise.resolved(Unit)
+      else Promise.rejected(IllegalStateException("WebSocket is not open"))
+    }
+    val current = socket
+    if (current == null) {
+      return Promise.rejected(IllegalStateException("WebSocket is not connected"))
+    }
     val sent = when (data) {
-      is Variant_ArrayBuffer_String.First -> socket.send(data.value.toByteArray().toByteString())
-      is Variant_ArrayBuffer_String.Second -> socket.send(data.value)
+      is Variant_ArrayBuffer_String.First ->
+        current.send(data.value.toByteArray().toByteString())
+      is Variant_ArrayBuffer_String.Second -> current.send(data.value)
     }
     return if (sent) Promise.resolved(Unit)
     else Promise.rejected(IllegalStateException("WebSocket is not open"))
@@ -198,6 +249,8 @@ class HybridT3WebSocket private constructor(
   private fun finish(errorMessage: String?, cancelSocket: Boolean) {
     val errListener: Callback<(message: String) -> Unit>?
     val closeListener: Callback<() -> Unit>?
+    val direct: T3DirectWebSocket?
+    val current: WebSocket?
     synchronized(lock) {
       if (isClosed) return
       isClosed = true
@@ -206,13 +259,15 @@ class HybridT3WebSocket private constructor(
       if (errorMessage != null) terminalError = errorMessage
       errListener = if (errorMessage != null) onError else null
       closeListener = onClosed
+      direct = directSocket
+      current = socket
       onOpened = null
       onMessage = null
       onError = null
       onClosed = null
     }
     if (cancelSocket) {
-      socket.close(1000, null)
+      if (direct != null) direct.close() else current?.close(1000, null)
     }
     if (errorMessage != null) {
       errListener?.callAndForget(errorMessage)
@@ -229,7 +284,7 @@ class HybridT3WebSocket private constructor(
       .readTimeout(0, TimeUnit.MILLISECONDS)
       .build()
 
-    override fun constructor(url: String, headers: Map<String, String>) =
-      HybridT3WebSocket(url, headers)
+    override fun constructor(url: String, headers: Map<String, String>, targetJson: String) =
+      HybridT3WebSocket(url, headers, targetJson)
   }
 }

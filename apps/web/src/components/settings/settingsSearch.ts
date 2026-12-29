@@ -1712,6 +1712,15 @@ const SETTINGS_ROWS = [
     cloudOnly: true,
   },
   {
+    id: "remote-access",
+    title: msg("Remote Access"),
+    to: "/settings/access",
+    targetId: "remote-access",
+    searchTerms: [
+      msg("tailscale vpn port forwarding public address reachable offline away from home tunnel"),
+    ],
+  },
+  {
     id: "mcp-url",
     localEnvironmentOnly: true,
     title: msg("MCP URL"),

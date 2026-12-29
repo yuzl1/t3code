@@ -2,9 +2,10 @@ internal import Foundation
 internal import NitroModules
 
 final class HybridT3WebSocket: HybridT3WebSocketSpec, @unchecked Sendable {
-  private let task: URLSessionWebSocketTask
+  private let task: URLSessionWebSocketTask?
   private let delegate: T3WebSocketDelegate?
   private let preconnected: T3PreconnectedWebSocket?
+  private let directSocket: T3DirectWebSocket?
   private let queue = DispatchQueue(label: "com.t3tools.platform.websocket")
 
   // Accessed only on `queue`.
@@ -19,18 +20,39 @@ final class HybridT3WebSocket: HybridT3WebSocketSpec, @unchecked Sendable {
   private var pendingMessages: [URLSessionWebSocketTask.Message] = []
   private var pendingByteCount = 0
 
-  init(url: String, headers: [String: String]) throws {
+  init(url: String, headers: [String: String], targetJson: String) throws {
     guard let parsed = URL(string: url),
       let scheme = parsed.scheme?.lowercased(),
       scheme == "ws" || scheme == "wss"
     else {
       throw RuntimeError("Invalid WebSocket URL: \(url)")
     }
+    let route = try T3DirectRoute(json: targetJson)
+    if route.requiresRouteAwareTransport {
+      let socket = try T3DirectWebSocket(url: url, headers: headers, route: route)
+      self.task = nil
+      self.delegate = nil
+      self.preconnected = nil
+      self.directSocket = socket
+      try super.init()
+      socket.onOpen = { [weak self] in self?.didOpen() }
+      socket.onText = { [weak self] text in self?.didReceive(.string(text)) }
+      socket.onData = { [weak self] data in self?.didReceive(.data(data)) }
+      socket.onError = { [weak self] message in
+        self?.queue.async { self?.finish(errorMessage: message) }
+      }
+      socket.onClosed = { [weak self] in
+        self?.queue.async { self?.finish(errorMessage: nil) }
+      }
+      socket.start()
+      return
+    }
     let reused = T3StartupPrefetch.shared.takePreconnectedWebSocket(url: url, headers: headers)
     if let reused {
       self.task = reused.task
       self.delegate = nil
       self.preconnected = reused
+      self.directSocket = nil
       try super.init()
       if let state = reused.attach(owner: self) {
         if state.completed {
@@ -57,22 +79,36 @@ final class HybridT3WebSocket: HybridT3WebSocketSpec, @unchecked Sendable {
     }
     let freshDelegate = T3WebSocketDelegate()
     self.task = T3StartupNetwork.session.webSocketTask(with: request)
-    self.task.maximumMessageSize = 16 * 1024 * 1024
+    self.task?.maximumMessageSize = 16 * 1024 * 1024
     self.delegate = freshDelegate
     self.preconnected = nil
+    self.directSocket = nil
     try super.init()
     freshDelegate.socket = self
-    task.delegate = freshDelegate
-    task.resume()
+    self.task?.delegate = freshDelegate
+    self.task?.resume()
     queue.async { self.startReceiving() }
   }
 
   deinit {
     receiveTask?.cancel()
-    task.cancel(with: .goingAway, reason: nil)
+    task?.cancel(with: .goingAway, reason: nil)
+    directSocket?.close()
   }
 
   func send(data: Variant_ArrayBuffer_String) throws -> any Promise<Void> {
+    if let directSocket {
+      switch data {
+      case .first(let buffer):
+        let bytes = buffer.toData(copyIfNeeded: true)
+        return .async { try await directSocket.send(data: bytes) }
+      case .second(let text):
+        return .async { try await directSocket.send(text: text) }
+      }
+    }
+    guard let task else {
+      throw RuntimeError("WebSocket is not connected")
+    }
     let message: URLSessionWebSocketTask.Message
     switch data {
     case .first(let buffer):
@@ -80,14 +116,15 @@ final class HybridT3WebSocket: HybridT3WebSocketSpec, @unchecked Sendable {
     case .second(let text):
       message = .string(text)
     }
-    return .async { [task] in
+    return .async {
       try await task.send(message)
     }
   }
 
   func close() throws {
     queue.async { self.finish(errorMessage: nil) }
-    task.cancel(with: .normalClosure, reason: nil)
+    directSocket?.close()
+    task?.cancel(with: .normalClosure, reason: nil)
   }
 
   func setOnOpened(listener: (any Callback<(), Void>)?) throws {
@@ -146,6 +183,7 @@ final class HybridT3WebSocket: HybridT3WebSocketSpec, @unchecked Sendable {
 
   private func startReceiving() {
     guard !isClosed, receiveTask == nil else { return }
+    guard let task else { return }
     receiveTask = Task { [weak self, task] in
       do {
         while !Task.isCancelled {
@@ -221,7 +259,8 @@ final class HybridT3WebSocket: HybridT3WebSocketSpec, @unchecked Sendable {
     receiveTask = nil
     pendingMessages.removeAll()
     pendingByteCount = 0
-    task.cancel(with: .normalClosure, reason: nil)
+    directSocket?.close()
+    task?.cancel(with: .normalClosure, reason: nil)
     if let errorMessage {
       terminalError = errorMessage
       onError?.callAndForget(errorMessage)

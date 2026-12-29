@@ -82,6 +82,7 @@
     "./remote": "./src/remote.ts",
     "./relaySigning": "./src/relaySigning.ts",
     "./dpop": "./src/dpop.ts",
+    "./hostProof": "./src/hostProof.ts",
     "./desktopBootstrapToken": "./src/desktopBootstrapToken.ts",
     "./desktopReadinessProof": "./src/desktopReadinessProof.ts",
     "./dpopCommon": "./src/dpopCommon.ts",

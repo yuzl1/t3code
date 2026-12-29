@@ -3,6 +3,7 @@ import { detailFromError, translatableDetail } from "../errors/translatable.ts";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
 import type { DesktopSshEnvironmentTarget } from "@t3tools/contracts/ipc";
+import type { DirectTlsTrust } from "@t3tools/contracts/server";
 import { resolveRemotePairingTarget } from "@t3tools/shared/remote";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -10,10 +11,12 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as HttpClient from "effect/http/HttpClient";
 
+import * as DirectTransport from "../platform/directTransport.ts";
 import {
   bootstrapRemoteBearerSession,
   exchangeRemoteDpopAccessToken,
@@ -24,6 +27,7 @@ import {
   normalizeHttpBaseUrl,
 } from "../environment/endpoint.ts";
 import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
+import { verifyRemoteHostIdentity } from "./hostIdentity.ts";
 import * as ClientCapabilities from "../platform/capabilities.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
 import {
@@ -33,6 +37,8 @@ import {
   type ConnectionCatalogEntry,
   type ConnectionCredential,
   DpopConnectionCredential,
+  resolveDirectTlsTrustCandidates,
+  serviceRouteForProfile,
   SshConnectionProfile,
   SshConnectionRegistration,
 } from "./catalog.ts";
@@ -42,6 +48,7 @@ import {
   BearerConnectionTarget,
   ConnectionBlockedError,
   ConnectionTransientError,
+  type DirectServiceRoute,
   SshConnectionTarget,
   type ConnectionAttemptError,
 } from "./model.ts";
@@ -51,8 +58,10 @@ import * as EnvironmentSupervisor from "./supervisor.ts";
 import { executeConnectedEnvironmentHttpRequest } from "../state/environmentHttpAuth.ts";
 import { orchestrationProtocolCompatibilityError } from "./compatibility.ts";
 import {
+  bearerConnectionId,
   connectionRouteId,
   connectionRoutes,
+  credentialIdForRoute,
   isRelayLearnedRoute,
   routeEntry,
   signsInThroughConnect,
@@ -64,6 +73,11 @@ export interface PairingConnectionInput {
   readonly host?: string;
   readonly pairingCode?: string;
   readonly expectedEnvironmentId?: EnvironmentId;
+  /** Fingerprint learned over Bonjour, a QR code, or an already paired route. */
+  readonly expectedHostKeyFingerprint?: string;
+  readonly tlsTrust?: DirectTlsTrust;
+  readonly transport?: BearerConnectionProfile["transport"];
+  readonly service?: DirectServiceRoute;
 }
 
 export interface SshConnectionInput {
@@ -81,6 +95,9 @@ export interface DirectPairingInput {
 export interface BearerConnectionUpdateInput {
   readonly environmentId: EnvironmentId;
   readonly httpBaseUrl: string;
+  readonly tlsTrust?: DirectTlsTrust;
+  readonly transport?: BearerConnectionProfile["transport"];
+  readonly service?: DirectServiceRoute;
 }
 
 export class ConnectionOnboarding extends Context.Service<
@@ -113,6 +130,9 @@ export class ConnectionOnboarding extends Context.Service<
     readonly reaches: (input: {
       readonly host: string;
       readonly environmentId: EnvironmentId;
+      readonly expectedHostKeyFingerprint?: string;
+      readonly transport?: BearerConnectionProfile["transport"];
+      readonly service?: DirectServiceRoute;
     }) => Effect.Effect<boolean>;
   }
 >()("@t3tools/client-runtime/connection/onboarding/ConnectionOnboarding") {}
@@ -132,10 +152,6 @@ const resolvePairingTarget = Effect.fn("clientRuntime.connection.onboarding.reso
   },
 );
 
-function bearerConnectionId(environmentId: EnvironmentId, httpBaseUrl: string): string {
-  return `bearer:${environmentId}:${new URL(httpBaseUrl).origin}`;
-}
-
 function differentMachineError(label: string) {
   return new ConnectionBlockedError({
     reason: "configuration",
@@ -145,92 +161,208 @@ function differentMachineError(label: string) {
   });
 }
 
+function directServiceProfileFields(service: DirectServiceRoute | undefined) {
+  return {
+    ...(service?.serviceName === undefined ? {} : { serviceName: service.serviceName }),
+    ...(service?.serviceType === undefined ? {} : { serviceType: service.serviceType }),
+    ...(service?.serviceDomain === undefined ? {} : { serviceDomain: service.serviceDomain }),
+    ...(service?.serviceInterface === undefined
+      ? {}
+      : { serviceInterface: service.serviceInterface }),
+    ...(service?.connectAddress === undefined ? {} : { connectAddress: service.connectAddress }),
+  };
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  const normalized = hostname.replace(/^\[|\]$/gu, "").toLowerCase();
+  return (
+    normalized === "localhost" ||
+    normalized.endsWith(".localhost") ||
+    normalized === "::1" ||
+    /^127\./u.test(normalized)
+  );
+}
+
+function tlsTrustCandidatesForUrl(
+  httpBaseUrl: string,
+  input: {
+    readonly hostKeyFingerprint?: string;
+    readonly tlsTrust?: DirectTlsTrust;
+  },
+): ReadonlyArray<DirectTlsTrust | undefined> {
+  const url = new URL(httpBaseUrl);
+  if (url.protocol !== "https:" || isLoopbackHostname(url.hostname)) return [undefined];
+  return resolveDirectTlsTrustCandidates(input);
+}
+
+const selectHttpClient = Effect.fn("clientRuntime.connection.onboarding.selectHttpClient")(
+  function* (target: DirectTransport.DirectTransportTarget) {
+    const standard = yield* HttpClient.HttpClient;
+    if (!DirectTransport.needsRouteAwareDirectTransport(target)) return standard;
+    const directTransport = yield* DirectTransport.DirectTransport;
+    return yield* directTransport.httpClientFor(target, standard);
+  },
+);
+
 const preparePairingRegistration = Effect.fn(
   "clientRuntime.connection.onboarding.preparePairingRegistration",
 )(function* (input: PairingConnectionInput) {
   const target = yield* resolvePairingTarget(input);
   const presentation = yield* ClientCapabilities.ClientPresentation;
-  const descriptor = yield* fetchRemoteEnvironmentDescriptor({
-    httpBaseUrl: target.httpBaseUrl,
-  }).pipe(Effect.mapError(mapRemoteEnvironmentError));
-  // Checked before redeeming the one-time code, so a wrong link is not spent.
-  if (
-    input.expectedEnvironmentId !== undefined &&
-    descriptor.environmentId !== input.expectedEnvironmentId
-  ) {
-    return yield* differentMachineError(descriptor.label);
-  }
-  const connectionId = bearerConnectionId(descriptor.environmentId, target.httpBaseUrl);
-  const route = {
-    target: new BearerConnectionTarget({
-      environmentId: descriptor.environmentId,
-      label: descriptor.label,
-      connectionId,
-    }),
-    profile: new BearerConnectionProfile({
-      connectionId,
-      environmentId: descriptor.environmentId,
-      label: descriptor.label,
+  const tlsTrustCandidates = tlsTrustCandidatesForUrl(target.httpBaseUrl, {
+    ...(input.expectedHostKeyFingerprint === undefined
+      ? {}
+      : { hostKeyFingerprint: input.expectedHostKeyFingerprint }),
+    ...(input.tlsTrust === undefined ? {} : { tlsTrust: input.tlsTrust }),
+  });
+  let verificationFailure: ConnectionAttemptError | undefined;
+  let verified:
+    | {
+        readonly descriptor: ExecutionEnvironmentDescriptor;
+        readonly endpointHttpClient: HttpClient.HttpClient;
+        readonly hostKeyFingerprint: string | null;
+        readonly tlsTrust: DirectTlsTrust | undefined;
+      }
+    | undefined;
+  for (const tlsTrust of tlsTrustCandidates) {
+    const endpointHttpClient = yield* selectHttpClient({
       httpBaseUrl: target.httpBaseUrl,
-      wsBaseUrl: target.wsBaseUrl,
-    }),
-  };
-  // The registry checks again under its lease; this early check keeps a refused code unspent.
-  if (input.expectedEnvironmentId === undefined) {
-    const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
-    yield* registry.assertKnownAddress({ ...route, profile: Option.some(route.profile) });
+      ...(input.expectedHostKeyFingerprint === undefined
+        ? {}
+        : { hostKeyFingerprint: input.expectedHostKeyFingerprint }),
+      ...(tlsTrust === undefined ? {} : { tlsTrust }),
+      ...(input.transport === undefined ? {} : { transport: input.transport }),
+      ...(input.service === undefined ? {} : { service: input.service }),
+    });
+    const descriptorResult = yield* fetchRemoteEnvironmentDescriptor({
+      httpBaseUrl: target.httpBaseUrl,
+    }).pipe(
+      Effect.mapError(mapRemoteEnvironmentError),
+      Effect.provideService(HttpClient.HttpClient, endpointHttpClient),
+      Effect.result,
+    );
+    if (Result.isFailure(descriptorResult)) {
+      verificationFailure = descriptorResult.failure;
+      continue;
+    }
+    const descriptor = descriptorResult.success;
+    if (
+      input.expectedEnvironmentId !== undefined &&
+      descriptor.environmentId !== input.expectedEnvironmentId
+    ) {
+      return yield* differentMachineError(descriptor.label);
+    }
+    const expectedHostKeyFingerprint =
+      input.expectedHostKeyFingerprint ?? descriptor.transportIdentity?.hostKeyFingerprint;
+    const hostProofResult = yield* verifyRemoteHostIdentity({
+      httpBaseUrl: target.httpBaseUrl,
+      expectedEnvironmentId: descriptor.environmentId,
+      ...(expectedHostKeyFingerprint === undefined ? {} : { expectedHostKeyFingerprint }),
+    }).pipe(Effect.provideService(HttpClient.HttpClient, endpointHttpClient), Effect.result);
+    if (Result.isFailure(hostProofResult)) {
+      verificationFailure = hostProofResult.failure;
+      continue;
+    }
+    verified = {
+      descriptor,
+      endpointHttpClient,
+      hostKeyFingerprint: hostProofResult.success,
+      tlsTrust,
+    };
+    break;
   }
-  const compatibilityError = orchestrationProtocolCompatibilityError(descriptor);
-  // An outdated server is still saved so it can be updated from this client.
-  if (compatibilityError !== null && compatibilityError.serverUpdateRequired !== true) {
-    return yield* compatibilityError;
+  if (verified === undefined) {
+    return yield* (
+      verificationFailure ??
+      new ConnectionBlockedError({
+        reason: "configuration",
+        ...translatableDetail(msg("The environment URL is invalid.")),
+      })
+    );
   }
-  // A key-bound session renews itself, but only on a host that can renew it. The proof is made
-  // before the one-time code is sent, so a device that cannot sign keeps the code for bearer.
-  const signer = yield* Effect.serviceOption(ManagedRelay.ManagedRelayDpopSigner);
-  const dpopProof =
-    descriptor.capabilities.accessTokenRenewal === true && Option.isSome(signer)
-      ? yield* signer.value
-          .createProof({
-            method: "POST",
-            url: environmentEndpointUrl(target.httpBaseUrl, "/oauth/token"),
-          })
-          .pipe(Effect.option)
-      : Option.none<string>();
-  if (Option.isSome(dpopProof)) {
-    const access = yield* exchangeRemoteDpopAccessToken({
+  const { descriptor, endpointHttpClient, hostKeyFingerprint, tlsTrust } = verified;
+  return yield* Effect.gen(function* () {
+    const connectionId = bearerConnectionId(
+      descriptor.environmentId,
+      target.httpBaseUrl,
+      hostKeyFingerprint ?? undefined,
+      input.service,
+    );
+    const route = {
+      target: new BearerConnectionTarget({
+        environmentId: descriptor.environmentId,
+        label: descriptor.label,
+        connectionId,
+      }),
+      profile: new BearerConnectionProfile({
+        connectionId,
+        environmentId: descriptor.environmentId,
+        label: descriptor.label,
+        httpBaseUrl: target.httpBaseUrl,
+        wsBaseUrl: target.wsBaseUrl,
+        ...(hostKeyFingerprint === null ? {} : { hostKeyFingerprint }),
+        ...(tlsTrust === undefined ? {} : { tlsTrust }),
+        ...(input.transport === undefined ? {} : { transport: input.transport }),
+        ...directServiceProfileFields(input.service),
+      }),
+    };
+    // The registry checks again under its lease; this early check keeps a refused code unspent.
+    if (input.expectedEnvironmentId === undefined) {
+      const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+      yield* registry.assertKnownAddress({ ...route, profile: Option.some(route.profile) });
+    }
+    const compatibilityError = orchestrationProtocolCompatibilityError(descriptor);
+    // An outdated server is still saved so it can be updated from this client.
+    if (compatibilityError !== null && compatibilityError.serverUpdateRequired !== true) {
+      return yield* compatibilityError;
+    }
+    // A key-bound session renews itself, but only on a host that can renew it. The proof is made
+    // before the one-time code is sent, so a device that cannot sign keeps the code for bearer.
+    const signer = yield* Effect.serviceOption(ManagedRelay.ManagedRelayDpopSigner);
+    const dpopProof =
+      descriptor.capabilities.accessTokenRenewal === true && Option.isSome(signer)
+        ? yield* signer.value
+            .createProof({
+              method: "POST",
+              url: environmentEndpointUrl(target.httpBaseUrl, "/oauth/token"),
+            })
+            .pipe(Effect.option)
+        : Option.none<string>();
+    if (Option.isSome(dpopProof)) {
+      const access = yield* exchangeRemoteDpopAccessToken({
+        httpBaseUrl: target.httpBaseUrl,
+        credential: target.credential,
+        clientMetadata: presentation.metadata,
+        dpopProof: dpopProof.value,
+      }).pipe(
+        // A rejected pairing code carries no DPoP reason; only a reported DPoP failure gets its hint.
+        Effect.mapError((error) =>
+          error._tag === "EnvironmentAuthInvalidError" && error.dpopFailureReason !== undefined
+            ? mapRemoteDpopEnvironmentError(error, "direct")
+            : mapRemoteEnvironmentError(error),
+        ),
+      );
+      return new BearerConnectionRegistration({
+        ...route,
+        credential: new DpopConnectionCredential({
+          accessToken: access.access_token,
+          expiresAtEpochMs: (yield* Clock.currentTimeMillis) + access.expires_in * 1_000,
+        }),
+      });
+    }
+    const access = yield* bootstrapRemoteBearerSession({
       httpBaseUrl: target.httpBaseUrl,
       credential: target.credential,
       clientMetadata: presentation.metadata,
-      dpopProof: dpopProof.value,
-    }).pipe(
-      // A rejected pairing code carries no DPoP reason; only a reported DPoP failure gets its hint.
-      Effect.mapError((error) =>
-        error._tag === "EnvironmentAuthInvalidError" && error.dpopFailureReason !== undefined
-          ? mapRemoteDpopEnvironmentError(error, "direct")
-          : mapRemoteEnvironmentError(error),
-      ),
-    );
+    }).pipe(Effect.mapError(mapRemoteEnvironmentError));
+
     return new BearerConnectionRegistration({
       ...route,
-      credential: new DpopConnectionCredential({
-        accessToken: access.access_token,
-        expiresAtEpochMs: (yield* Clock.currentTimeMillis) + access.expires_in * 1_000,
+      credential: new BearerConnectionCredential({
+        token: access.access_token,
       }),
     });
-  }
-  const access = yield* bootstrapRemoteBearerSession({
-    httpBaseUrl: target.httpBaseUrl,
-    credential: target.credential,
-    clientMetadata: presentation.metadata,
-  }).pipe(Effect.mapError(mapRemoteEnvironmentError));
-
-  return new BearerConnectionRegistration({
-    ...route,
-    credential: new BearerConnectionCredential({
-      token: access.access_token,
-    }),
-  });
+  }).pipe(Effect.provideService(HttpClient.HttpClient, endpointHttpClient));
 });
 
 const registerPairingConnection = Effect.fn(
@@ -344,10 +476,17 @@ const pairDirectlyConnection = Effect.fn("clientRuntime.connection.onboarding.pa
       )
       .pipe(Effect.ignore);
     // The code is redeemed only after the address answers as this environment.
+    const learnedService = serviceRouteForProfile(learned);
     const paired = yield* preparePairingRegistration({
       host: learned.httpBaseUrl,
       pairingCode: issued.credential,
       expectedEnvironmentId: input.environmentId,
+      ...(learned.hostKeyFingerprint === undefined
+        ? {}
+        : { expectedHostKeyFingerprint: learned.hostKeyFingerprint }),
+      ...(learned.tlsTrust === undefined ? {} : { tlsTrust: learned.tlsTrust }),
+      ...(learned.transport === undefined ? {} : { transport: learned.transport }),
+      ...(learnedService === undefined ? {} : { service: learnedService }),
     }).pipe(Effect.tapError(() => revokeUnusedCode));
     if (paired.credential._tag !== "DpopConnectionCredential") {
       return yield* directPairingError(msg("This device could not sign the pairing request."));
@@ -358,6 +497,7 @@ const pairDirectlyConnection = Effect.fn("clientRuntime.connection.onboarding.pa
       profile: new BearerConnectionProfile({
         ...paired.profile,
         ...(learned.network === undefined ? {} : { network: learned.network }),
+        ...(learned.transport === undefined ? {} : { transport: learned.transport }),
         pairedOver: "t3-connect",
       }),
     });
@@ -370,8 +510,31 @@ const pairDirectlyConnection = Effect.fn("clientRuntime.connection.onboarding.pa
 
 const REACHABILITY_TIMEOUT_MS = 6_000;
 
+const isBearerProfile = Schema.is(BearerConnectionProfile);
+
+function profileHostKeyFingerprint(entry: ConnectionCatalogEntry): string | undefined {
+  const profile = Option.getOrNull(entry.profile);
+  return profile?._tag === "BearerConnectionProfile" ? profile.hostKeyFingerprint : undefined;
+}
+
+function profileTransport(entry: ConnectionCatalogEntry): BearerConnectionProfile["transport"] {
+  const profile = Option.getOrNull(entry.profile);
+  return profile?._tag === "BearerConnectionProfile" ? profile.transport : undefined;
+}
+
+function profileService(entry: ConnectionCatalogEntry): DirectServiceRoute | undefined {
+  const profile = Option.getOrNull(entry.profile);
+  return profile?._tag === "BearerConnectionProfile" ? serviceRouteForProfile(profile) : undefined;
+}
+
 const reachesEnvironment = Effect.fn("clientRuntime.connection.onboarding.reachesEnvironment")(
-  function* (input: { readonly host: string; readonly environmentId: EnvironmentId }) {
+  function* (input: {
+    readonly host: string;
+    readonly environmentId: EnvironmentId;
+    readonly expectedHostKeyFingerprint?: string;
+    readonly transport?: BearerConnectionProfile["transport"];
+    readonly service?: DirectServiceRoute;
+  }) {
     const httpBaseUrl = yield* Effect.try({
       try: () => normalizeHttpBaseUrl(input.host),
       catch: () =>
@@ -380,16 +543,57 @@ const reachesEnvironment = Effect.fn("clientRuntime.connection.onboarding.reache
           ...translatableDetail(msg("The environment URL is invalid.")),
         }),
     });
-    const descriptor = yield* fetchRemoteEnvironmentDescriptor({
-      httpBaseUrl,
-      timeoutMs: REACHABILITY_TIMEOUT_MS,
+    const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+    const saved = (yield* SubscriptionRef.get(registry.entries)).get(input.environmentId);
+    const expectedHostKeyFingerprint =
+      input.expectedHostKeyFingerprint ??
+      (saved === undefined ? undefined : profileHostKeyFingerprint(saved));
+    const transport =
+      input.transport ?? (saved === undefined ? undefined : profileTransport(saved));
+    const savedProfile = saved === undefined ? null : Option.getOrNull(saved.profile);
+    const savedTlsTrust =
+      savedProfile?._tag === "BearerConnectionProfile" ? savedProfile.tlsTrust : undefined;
+    const service = input.service ?? (saved === undefined ? undefined : profileService(saved));
+    const candidates = tlsTrustCandidatesForUrl(httpBaseUrl, {
+      ...(expectedHostKeyFingerprint === undefined
+        ? {}
+        : { hostKeyFingerprint: expectedHostKeyFingerprint }),
+      ...(savedTlsTrust === undefined ? {} : { tlsTrust: savedTlsTrust }),
     });
-    return descriptor.environmentId === input.environmentId;
+    for (const tlsTrust of candidates) {
+      const endpointHttpClient = yield* selectHttpClient({
+        httpBaseUrl,
+        ...(expectedHostKeyFingerprint === undefined
+          ? {}
+          : { hostKeyFingerprint: expectedHostKeyFingerprint }),
+        ...(tlsTrust === undefined ? {} : { tlsTrust }),
+        ...(transport === undefined ? {} : { transport }),
+        ...(service === undefined ? {} : { service }),
+      }).pipe(Effect.option);
+      if (Option.isNone(endpointHttpClient)) continue;
+      const verified = yield* Effect.gen(function* () {
+        const descriptor = yield* fetchRemoteEnvironmentDescriptor({
+          httpBaseUrl,
+          timeoutMs: REACHABILITY_TIMEOUT_MS,
+        });
+        if (descriptor.environmentId !== input.environmentId) return false;
+        yield* verifyRemoteHostIdentity({
+          httpBaseUrl,
+          expectedEnvironmentId: input.environmentId,
+          timeoutMs: REACHABILITY_TIMEOUT_MS,
+          ...(expectedHostKeyFingerprint === undefined ? {} : { expectedHostKeyFingerprint }),
+        });
+        return true;
+      }).pipe(
+        Effect.provideService(HttpClient.HttpClient, endpointHttpClient.value),
+        Effect.orElseSucceed(() => false),
+      );
+      if (verified) return true;
+    }
+    return false;
   },
   Effect.orElseSucceed(() => false),
 );
-
-const isBearerProfile = Schema.is(BearerConnectionProfile);
 
 const updateBearerConnection = Effect.fn(
   "clientRuntime.connection.onboarding.updateBearerConnection",
@@ -406,12 +610,97 @@ const updateBearerConnection = Effect.fn(
   const entry = saved === undefined || route === undefined ? saved : routeEntry(saved, route);
   const credential =
     entry?.target._tag === "BearerConnectionTarget"
-      ? yield* credentials.get(entry.target.connectionId)
+      ? yield* credentials.get(
+          credentialIdForRoute({ target: entry.target, profile: entry.profile }),
+        )
       : Option.none();
+  const savedFingerprint = entry === undefined ? undefined : profileHostKeyFingerprint(entry);
+  const transport = input.transport ?? (entry === undefined ? undefined : profileTransport(entry));
+  const savedProfile = entry === undefined ? null : Option.getOrNull(entry.profile);
+  const savedTlsTrust =
+    savedProfile?._tag === "BearerConnectionProfile" ? savedProfile.tlsTrust : undefined;
+  const normalizedUrl = yield* Effect.try({
+    try: () => normalizeHttpBaseUrl(input.httpBaseUrl),
+    catch: (cause) =>
+      new ConnectionBlockedError({
+        reason: "configuration",
+        ...(cause instanceof Error
+          ? detailFromError(cause)
+          : translatableDetail(msg("The environment URL is invalid."))),
+      }),
+  });
+  const savedService =
+    savedProfile?._tag === "BearerConnectionProfile"
+      ? serviceRouteForProfile(savedProfile)
+      : undefined;
+  const sameOrigin =
+    savedProfile?._tag === "BearerConnectionProfile"
+      ? new URL(savedProfile.httpBaseUrl).origin === new URL(normalizedUrl).origin
+      : false;
+  const service = input.service ?? (sameOrigin ? savedService : undefined);
+  const explicitTlsTrust = input.tlsTrust ?? savedTlsTrust;
+  const trustCandidates = tlsTrustCandidatesForUrl(normalizedUrl, {
+    ...(savedFingerprint === undefined ? {} : { hostKeyFingerprint: savedFingerprint }),
+    ...(explicitTlsTrust === undefined ? {} : { tlsTrust: explicitTlsTrust }),
+  });
+  let selectedTlsTrust: DirectTlsTrust | undefined;
+  let verifiedHostKeyFingerprint: string | null = null;
+  let verificationFailure: ConnectionAttemptError | undefined;
+  let verified = false;
+  for (const tlsTrust of trustCandidates) {
+    const endpointHttpClient = yield* selectHttpClient({
+      httpBaseUrl: normalizedUrl,
+      ...(savedFingerprint === undefined ? {} : { hostKeyFingerprint: savedFingerprint }),
+      ...(tlsTrust === undefined ? {} : { tlsTrust }),
+      ...(transport === undefined ? {} : { transport }),
+      ...(service === undefined ? {} : { service }),
+    });
+    const descriptorResult = yield* fetchRemoteEnvironmentDescriptor({
+      httpBaseUrl: normalizedUrl,
+    }).pipe(
+      Effect.mapError(mapRemoteEnvironmentError),
+      Effect.provideService(HttpClient.HttpClient, endpointHttpClient),
+      Effect.result,
+    );
+    if (Result.isFailure(descriptorResult)) {
+      verificationFailure = descriptorResult.failure;
+      continue;
+    }
+    if (descriptorResult.success.environmentId !== input.environmentId) {
+      verificationFailure = differentMachineError(descriptorResult.success.label);
+      continue;
+    }
+    const verification = yield* verifyRemoteHostIdentity({
+      httpBaseUrl: normalizedUrl,
+      expectedEnvironmentId: input.environmentId,
+      ...(savedFingerprint === undefined ? {} : { expectedHostKeyFingerprint: savedFingerprint }),
+    }).pipe(Effect.provideService(HttpClient.HttpClient, endpointHttpClient), Effect.result);
+    if (Result.isSuccess(verification)) {
+      verified = true;
+      verifiedHostKeyFingerprint = verification.success;
+      selectedTlsTrust = tlsTrust;
+      break;
+    }
+    verificationFailure = verification.failure;
+  }
+  if (!verified) {
+    return yield* (
+      verificationFailure ??
+      new ConnectionBlockedError({
+        reason: "configuration",
+        ...translatableDetail(msg("The environment URL is invalid.")),
+      })
+    );
+  }
   const registration = yield* prepareBearerConnectionUpdate({
     input,
     entry: Option.fromUndefinedOr(entry),
     credential,
+    ...(verifiedHostKeyFingerprint === null
+      ? {}
+      : { hostKeyFingerprint: verifiedHostKeyFingerprint }),
+    ...(selectedTlsTrust === undefined ? {} : { tlsTrust: selectedTlsTrust }),
+    ...(service === undefined ? {} : { service }),
   });
   yield* registry.register(registration);
 });
@@ -422,6 +711,8 @@ export const prepareBearerConnectionUpdate = Effect.fn(
   readonly input: BearerConnectionUpdateInput;
   readonly entry: Option.Option<ConnectionCatalogEntry>;
   readonly credential: Option.Option<ConnectionCredential>;
+  readonly hostKeyFingerprint?: string;
+  readonly tlsTrust?: DirectTlsTrust;
 }) {
   const entry = Option.getOrNull(options.entry);
   if (
@@ -457,7 +748,16 @@ export const prepareBearerConnectionUpdate = Effect.fn(
           : translatableDetail(msg("The environment URL is invalid."))),
       }),
   });
-  const connectionId = entry.target.connectionId;
+  const hostKeyFingerprint = options.hostKeyFingerprint ?? entry.profile.value.hostKeyFingerprint;
+  const tlsTrust = options.tlsTrust ?? entry.profile.value.tlsTrust;
+  const savedService = serviceRouteForProfile(entry.profile.value);
+  const sameOrigin =
+    new URL(entry.profile.value.httpBaseUrl).origin === new URL(httpBaseUrl).origin;
+  const service = options.input.service ?? (sameOrigin ? savedService : undefined);
+  const connectionId =
+    hostKeyFingerprint === undefined
+      ? entry.target.connectionId
+      : bearerConnectionId(options.input.environmentId, httpBaseUrl, hostKeyFingerprint, service);
   return new BearerConnectionRegistration({
     target: new BearerConnectionTarget({
       environmentId: options.input.environmentId,
@@ -470,6 +770,12 @@ export const prepareBearerConnectionUpdate = Effect.fn(
       label,
       httpBaseUrl,
       wsBaseUrl: deriveWsBaseUrl(httpBaseUrl),
+      ...(hostKeyFingerprint === undefined ? {} : { hostKeyFingerprint }),
+      ...(tlsTrust === undefined ? {} : { tlsTrust }),
+      ...(options.input.transport === undefined && entry.profile.value.transport === undefined
+        ? {}
+        : { transport: options.input.transport ?? entry.profile.value.transport }),
+      ...directServiceProfileFields(service),
       ...(entry.profile.value.pairedOver === undefined
         ? {}
         : { pairedOver: entry.profile.value.pairedOver }),
@@ -584,11 +890,13 @@ export const make = Effect.gen(function* () {
       },
       Effect.provideService(EnvironmentRegistry.EnvironmentRegistry, registry),
       Effect.provideService(ConnectionCredentialStore.ConnectionCredentialStore, credentials),
+      Effect.provideService(HttpClient.HttpClient, httpClient),
     ),
     reaches: Effect.fnUntraced(
       function* (input) {
         return yield* reachesEnvironment(input);
       },
+      Effect.provideService(EnvironmentRegistry.EnvironmentRegistry, registry),
       Effect.provideService(HttpClient.HttpClient, httpClient),
     ),
   });

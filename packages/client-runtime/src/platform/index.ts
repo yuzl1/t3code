@@ -1,4 +1,5 @@
 export * as ClientCapabilities from "./capabilities.ts";
+export * as DirectTransport from "./directTransport.ts";
 export * as Persistence from "./persistence.ts";
 // Flat so consumers' inferred types can name it.
 export { ConnectionPersistenceError } from "./persistence.ts";

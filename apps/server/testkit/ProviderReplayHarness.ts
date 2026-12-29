@@ -116,6 +116,7 @@ export function makeReplayServerConfig(
       otlpLogsExport: DEFAULT_SIGNAL_EXPORT,
       mode: "web",
       port: 0,
+      directPort: 0,
       host: undefined,
       cwd: process.cwd(),
       baseDir,

@@ -289,8 +289,21 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   cloudMintKeyManifests: Schema.optionalKey(Schema.Boolean),
   /** Max count-windowed stream chunks a single WebSocket Ack releases when `?ackWindow=<n>` is set. */
   wsAckWindow: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
+  /** Advertises `_t3code._tcp` and accepts pinned TLS 1.3 on the default direct port 7455. */
+  localDiscovery: Schema.optionalKey(Schema.Boolean),
+  /** Honors `remoteAccessEnabled` and `remoteAccessAddresses`; never performs NAT traversal. */
+  remoteAccessSettings: Schema.optionalKey(Schema.Boolean),
 });
 export type ExecutionEnvironmentCapabilities = typeof ExecutionEnvironmentCapabilities.Type;
+
+export const EnvironmentTransportIdentity = Schema.Struct({
+  /** SHA-256 of the TLS public key's SubjectPublicKeyInfo DER, lowercase hex. */
+  hostKeyFingerprint: TrimmedNonEmptyString,
+  /** SHA-256 of the self-signed TLS certificate DER, lowercase hex. */
+  certificateFingerprint: TrimmedNonEmptyString,
+  tlsPort: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
+});
+export type EnvironmentTransportIdentity = typeof EnvironmentTransportIdentity.Type;
 
 export const ExecutionEnvironmentDescriptor = Schema.Struct({
   environmentId: EnvironmentId,
@@ -306,6 +319,11 @@ export const ExecutionEnvironmentDescriptor = Schema.Struct({
    * for it or report it as failing. Absent on older servers and until two days are measured.
    */
   alwaysOn: Schema.optionalKey(Schema.Boolean),
+  /**
+   * Stable identity for direct discovery. Clients pin it after pairing; another IP or transport
+   * keeps the same environment and credentials only while this identity matches.
+   */
+  transportIdentity: Schema.optionalKey(EnvironmentTransportIdentity),
   capabilities: ExecutionEnvironmentCapabilities,
 });
 export type ExecutionEnvironmentDescriptor = typeof ExecutionEnvironmentDescriptor.Type;

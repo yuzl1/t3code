@@ -36,6 +36,37 @@ const nextPublishedState = (emit: () => void) =>
   });
 
 describe("DesktopUpdates", () => {
+  it("accepts the upstream and fork GitHub feeds as official desktop feeds", () => {
+    assert.isTrue(
+      DesktopUpdates.isOfficialDesktopUpdateFeed({
+        provider: "github",
+        owner: "pingdotgg",
+        repo: "t3code",
+      }),
+    );
+    assert.isTrue(
+      DesktopUpdates.isOfficialDesktopUpdateFeed({
+        provider: "github",
+        owner: "yuzl1",
+        repo: "t3code",
+      }),
+    );
+    assert.isFalse(
+      DesktopUpdates.isOfficialDesktopUpdateFeed({
+        provider: "github",
+        owner: "someone",
+        repo: "t3code",
+      }),
+    );
+    assert.isFalse(
+      DesktopUpdates.isOfficialDesktopUpdateFeed({
+        provider: "generic",
+        owner: "yuzl1",
+        repo: "t3code",
+      }),
+    );
+  });
+
   it.effect("updates dpkg-owned Linux installs but leaves repackaged copies off", () =>
     Effect.gen(function* () {
       const linuxState = (options: UpdatesHarnessOptions) =>

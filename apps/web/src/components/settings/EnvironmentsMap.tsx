@@ -211,12 +211,18 @@ function routeKindLabel(kind: ConnectionRouteKind, gt: GT): string {
       return "T3 Connect";
     case "loopback":
       return gt`This device`;
+    case "usb":
+      return gt`USB`;
+    case "awdl":
+      return gt`Direct`;
     case "lan":
       return "LAN";
     case "tailnet":
       return "Tailscale";
     case "vpn":
       return "VPN";
+    case "remote":
+      return gt`Remote Access`;
     case "ssh":
       return "SSH";
     case "public":

@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   deriveAuthClientMetadata,
   isDirectRouteRequest,
+  isLoopbackPeerRequest,
   isTailscalePeerRequest,
   resolveSessionCookieName,
 } from "./utils.ts";
@@ -101,6 +102,31 @@ describe("isDirectRouteRequest", () => {
     // Only a peer the server sees on Tailscale itself vouches for a name the client dialed.
     expect(isTailscalePeerRequest(request)).toBe(tailscalePeer);
   });
+});
+
+describe("isLoopbackPeerRequest", () => {
+  it.each([
+    { peer: "127.0.0.1", headers: {}, loopback: true },
+    { peer: "127.0.0.53", headers: {}, loopback: true },
+    { peer: "::1", headers: {}, loopback: true },
+    {
+      peer: "192.168.1.20",
+      headers: { "x-forwarded-for": "127.0.0.1" },
+      loopback: false,
+    },
+    {
+      peer: "203.0.113.7",
+      headers: { forwarded: "for=127.0.0.1" },
+      loopback: false,
+    },
+    { peer: undefined, headers: { "x-forwarded-for": "127.0.0.1" }, loopback: false },
+  ])(
+    "treats peer $peer with forwarding headers $headers as loopback: $loopback",
+    ({ peer, headers, loopback }) => {
+      const request = { headers, source: { remoteAddress: peer } } as never;
+      expect(isLoopbackPeerRequest(request)).toBe(loopback);
+    },
+  );
 });
 
 describe("session cookie isolation", () => {

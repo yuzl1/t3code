@@ -1,4 +1,6 @@
+import type { EnvironmentTransportIdentity } from "@t3tools/contracts/environment";
 import type { ServerDirectEndpoint } from "@t3tools/contracts/server";
+import { normalizeRemoteAccessAddress } from "@t3tools/contracts/settings";
 import {
   buildTailscaleHttpsBaseUrl,
   probeTailscaleHttpsEndpoint,
@@ -31,6 +33,8 @@ import {
 
 import * as ManagedEndpointRuntime from "../cloud/ManagedEndpointRuntime.ts";
 import * as ServerConfig from "../config.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as DirectTransportStatus from "./DirectTransportStatus.ts";
 import * as PrivateNetworkListener from "./PrivateNetworkListener.ts";
 import * as ServerEnvironment from "./ServerEnvironment.ts";
 import { isLinuxVirtualMachine } from "./ServerEnvironmentMachine.ts";
@@ -111,6 +115,56 @@ export function resolveBoundEndpoints(input: {
       kind: tailscaleAddresses.has(address) ? "tailnet" : "lan",
       httpBaseUrl: `http://${formatHostForUrl(address)}:${input.port}/`,
     }));
+}
+
+/**
+ * Direct LAN traffic moves to the TLS listener once it is bound. Remote Access
+ * is only an explicit list supplied by the user; this function never discovers
+ * public addresses or performs NAT traversal.
+ */
+export function withDirectTransport(
+  endpoints: ReadonlyArray<ServerDirectEndpoint>,
+  input: {
+    readonly identity?: EnvironmentTransportIdentity | undefined;
+    readonly remoteAccessEnabled?: boolean;
+    readonly remoteAccessAddresses?: ReadonlyArray<string>;
+  },
+): ReadonlyArray<ServerDirectEndpoint> {
+  const { identity } = input;
+  if (identity === undefined) return endpoints;
+  const secure = endpoints.map((endpoint): ServerDirectEndpoint => {
+    try {
+      const url = new URL(endpoint.httpBaseUrl);
+      if (url.protocol !== "http:") {
+        return endpoint.tlsTrust === undefined ? { ...endpoint, tlsTrust: "system-ca" } : endpoint;
+      }
+      return {
+        ...endpoint,
+        httpBaseUrl: `https://${formatHostForUrl(url.hostname)}:${identity.tlsPort}/`,
+        hostKeyFingerprint: identity.hostKeyFingerprint,
+        tlsTrust: "pinned-host",
+      };
+    } catch {
+      return endpoint;
+    }
+  });
+  if (input.remoteAccessEnabled !== true) return secure;
+  const seen = new Set(secure.map((endpoint) => endpoint.httpBaseUrl));
+  const remote = (input.remoteAccessAddresses ?? []).flatMap(
+    (address): ReadonlyArray<ServerDirectEndpoint> => {
+      const normalized = normalizeRemoteAccessAddress(address);
+      if (normalized === null || seen.has(normalized)) return [];
+      seen.add(normalized);
+      return [
+        {
+          kind: "remote",
+          httpBaseUrl: normalized,
+          hostKeyFingerprint: identity.hostKeyFingerprint,
+        },
+      ];
+    },
+  );
+  return [...secure, ...remote];
 }
 
 const SYSFS_NET = "/sys/class/net";
@@ -199,6 +253,10 @@ export const make = Effect.gen(function* () {
   const environmentId = yield* (yield* ServerEnvironment.ServerEnvironment).getEnvironmentId;
   const listener = yield* PrivateNetworkListener.PrivateNetworkListener;
   const endpointRuntime = yield* ManagedEndpointRuntime.CloudManagedEndpointRuntime;
+  const transportStatusService = yield* Effect.serviceOption(
+    DirectTransportStatus.DirectTransportStatusService,
+  );
+  const settingsService = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   // Only a listener nobody asked for checks once whether it runs in a cloud. Not every provider
   // serves metadata, so one that T3 Connect opens stays off the LAN of any virtual machine; `--lan`
   // opens it at home.
@@ -230,18 +288,23 @@ export const make = Effect.gen(function* () {
   const resolveBound = Effect.fn("DirectEndpoints.resolveBound")(function* (
     host: string | undefined,
   ) {
-    const isCloudVm = isLoopbackHost(host) ? false : yield* onCloudVm;
+    const transportStatus = Option.isSome(transportStatusService)
+      ? yield* transportStatusService.value.getStatus
+      : undefined;
+    // The TLS listener binds all interfaces when the regular server is loopback-only.
+    const scanHost = transportStatus?.listening === true && isLoopbackHost(host) ? "0.0.0.0" : host;
+    const isCloudVm = isLoopbackHost(scanHost) ? false : yield* onCloudVm;
     const captureSeq = ++boundCaptureSeq;
     const interfaces = networkInterfaces();
     const isolatedBridges =
-      platform === "linux" && isWildcardHost(host)
+      platform === "linux" && isWildcardHost(scanHost)
         ? yield* readIsolatedLinuxBridges(Object.keys(interfaces)).pipe(
             Effect.provideService(FileSystem.FileSystem, fileSystem),
           )
         : undefined;
     const bound = resolveBoundEndpoints({
       platform,
-      host,
+      host: scanHost,
       port: config.port,
       interfaces,
       onCloudVm: isCloudVm,
@@ -291,9 +354,22 @@ export const make = Effect.gen(function* () {
             !tailnetIpv4Addresses.includes(new URL(endpoint.httpBaseUrl).hostname),
         )
       : endpoints;
+    const transportStatus = Option.isSome(transportStatusService)
+      ? yield* transportStatusService.value.getStatus
+      : undefined;
+    const settings = Option.isSome(settingsService)
+      ? yield* settingsService.value.getSettings.pipe(Effect.orElseSucceed(() => undefined))
+      : undefined;
+    const direct = withDirectTransport(usable, {
+      ...(transportStatus?.listening === true && transportStatus.identity !== undefined
+        ? { identity: transportStatus.identity }
+        : {}),
+      remoteAccessEnabled: settings?.remoteAccessEnabled === true,
+      remoteAccessAddresses: settings?.remoteAccessAddresses ?? [],
+    });
     return Option.isSome(servedUrl)
-      ? [...usable, { kind: "tailnet" as const, httpBaseUrl: servedUrl.value }]
-      : usable;
+      ? [...direct, { kind: "tailnet" as const, httpBaseUrl: servedUrl.value }]
+      : direct;
   });
 
   const resolve = Effect.gen(function* () {
@@ -332,6 +408,43 @@ export const make = Effect.gen(function* () {
     }
     return yield* resolveAvailable();
   });
+
+  const lastPublished = yield* Ref.make<string | null>(null);
+  const publishSnapshot = Effect.gen(function* () {
+    const endpoints = yield* resolveAvailable();
+    const signature = endpoints
+      .map(
+        (endpoint) =>
+          `${endpoint.kind}\u0000${endpoint.httpBaseUrl}\u0000${endpoint.hostKeyFingerprint ?? ""}\u0000${
+            endpoint.tlsTrust ?? ""
+          }`,
+      )
+      .join("\u0001");
+    const changed = yield* Ref.modify(lastPublished, (previous) =>
+      previous === signature ? [false, previous] : [true, signature],
+    );
+    if (changed) yield* PubSub.publish(changes, undefined);
+  });
+  if (Option.isSome(transportStatusService)) {
+    yield* transportStatusService.value.statusChanges.pipe(
+      Stream.drop(1),
+      Stream.runForEach(() => publishSnapshot),
+      Effect.forkScoped,
+    );
+  }
+  if (Option.isSome(settingsService)) {
+    const settingsChanges = yield* settingsService.value.subscribeChanges;
+    yield* settingsChanges.pipe(
+      Stream.runForEach(() => publishSnapshot),
+      Effect.forkScoped,
+    );
+  }
+  if (Option.isSome(transportStatusService) || Option.isSome(settingsService)) {
+    yield* Stream.tick(Duration.seconds(5)).pipe(
+      Stream.runForEach(() => publishSnapshot),
+      Effect.forkScoped,
+    );
+  }
 
   return DirectEndpoints.of({
     resolveAvailable,

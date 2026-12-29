@@ -157,6 +157,7 @@ import {
   SavedBackendListRow,
 } from "./SavedEnvironmentRows";
 import { AddEnvironmentDialog } from "./AddEnvironmentDialog";
+import { RemoteAccessSettingsSection } from "./RemoteAccessSettingsSection";
 
 const DEFAULT_TAILSCALE_SERVE_PORT = 443;
 const EMPTY_ADVERTISED_ENDPOINTS: ReadonlyArray<AdvertisedEndpoint> = [];
@@ -1353,6 +1354,12 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
               </details>
             ) : null}
           </SettingsSection>
+          {accessEnvironmentId !== null ? (
+            <RemoteAccessSettingsSection
+              key={accessEnvironmentId}
+              environmentId={accessEnvironmentId}
+            />
+          ) : null}
 
           <AlertDialog
             open={pendingDesktopServerExposureMode !== null && canManageLocalBackend}

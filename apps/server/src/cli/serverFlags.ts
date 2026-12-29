@@ -19,6 +19,11 @@ const portFlag = Flag.Int("port").pipe(
   Flag.withDescription("Port for the HTTP/WebSocket server."),
   Flag.optional,
 );
+const directPortFlag = Flag.Int("direct-port").pipe(
+  Flag.withSchema(PortFlagSchema),
+  Flag.withDescription("TLS 1.3 port for direct device connections (default 7455)."),
+  Flag.optional,
+);
 const hostFlag = Flag.String("host").pipe(
   Flag.withDescription("Host/interface to bind (for example 127.0.0.1, 0.0.0.0, or a Tailnet IP)."),
   Flag.optional,
@@ -77,6 +82,7 @@ const lanFlag = Flag.Boolean("lan").pipe(
 export const sharedServerCommandFlags = {
   mode: modeFlag,
   port: portFlag,
+  directPort: directPortFlag,
   host: hostFlag,
   baseDir: baseDirFlag,
   cwd: Argument.String("cwd").pipe(

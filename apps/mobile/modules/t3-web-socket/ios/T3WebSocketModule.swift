@@ -1,9 +1,10 @@
 import ExpoModulesCore
 import Foundation
 
-private final class Connection {
+private final class Connection: @unchecked Sendable {
   let id: Int
   var task: URLSessionWebSocketTask?
+  var directSocket: T3DirectWebSocket?
   var finished = false
   var requestedCloseCode: Int?
   var failure: String?
@@ -52,16 +53,58 @@ public final class T3WebSocketModule: Module {
       return connection.id
     }
 
+    Function("connectDirect") { (url: String, headersJson: String, targetJson: String) -> Int in
+      let headers = try self.directHeaders(headersJson)
+      let route = try T3DirectRoute(json: targetJson)
+      let socket = try T3DirectWebSocket(url: url, headers: headers, route: route)
+      let connection = self.withLock { () -> Connection in
+        let connection = Connection(id: self.nextId)
+        self.nextId += 1
+        connection.directSocket = socket
+        self.connections[connection.id] = connection
+        return connection
+      }
+      socket.onOpen = { [weak self] in self?.directOpened(connection) }
+      socket.onText = { [weak self] text in self?.directMessage(connection, text: text) }
+      socket.onData = { [weak self] data in self?.directMessage(connection, data: data) }
+      socket.onError = { [weak self] message in self?.directError(connection, message: message) }
+      socket.onClosed = { [weak self] in self?.directClosed(connection) }
+      socket.start()
+      return connection.id
+    }
+
     Function("sendText") { (id: Int, text: String) in
-      guard let connection = self.connection(id), let task = connection.task else { return }
+      guard let connection = self.connection(id) else { return }
+      if let directSocket = connection.directSocket {
+        Task { [weak self] in
+          do {
+            try await directSocket.send(text: text)
+          } catch {
+            self?.directError(connection, message: error.localizedDescription)
+          }
+        }
+        return
+      }
+      guard let task = connection.task else { return }
       task.send(.string(text)) { [weak self] error in
         if let error { self?.fail(connection, task: task, error: error) }
       }
     }
 
     Function("sendBinary") { (id: Int, bytes: Uint8Array) in
-      guard let connection = self.connection(id), let task = connection.task else { return }
+      guard let connection = self.connection(id) else { return }
       let data = Data(bytes: bytes.rawPointer, count: bytes.byteLength)
+      if let directSocket = connection.directSocket {
+        Task { [weak self] in
+          do {
+            try await directSocket.send(data: data)
+          } catch {
+            self?.directError(connection, message: error.localizedDescription)
+          }
+        }
+        return
+      }
+      guard let task = connection.task else { return }
       task.send(.data(data)) { [weak self] error in
         if let error { self?.fail(connection, task: task, error: error) }
       }
@@ -69,6 +112,12 @@ public final class T3WebSocketModule: Module {
 
     Function("close") { (id: Int, code: Int, reason: String) in
       guard let connection = self.connection(id) else { return }
+      if let directSocket = connection.directSocket {
+        self.withLock { connection.requestedCloseCode = code }
+        directSocket.close()
+        self.finishDirect(connection, code: code, reason: reason, clean: true)
+        return
+      }
       // URLSession can only send the codes it names; anything else goes out as a normal closure.
       let closeCode = URLSessionWebSocketTask.CloseCode(rawValue: code).flatMap { $0 == .invalid ? nil : $0 } ?? .normalClosure
       let task = self.withLock { () -> URLSessionWebSocketTask? in
@@ -78,7 +127,71 @@ public final class T3WebSocketModule: Module {
       task?.cancel(with: closeCode, reason: reason.isEmpty ? nil : reason.data(using: .utf8))
     }
 
+    AsyncFunction("scanDirectEnvironments") { () async -> [[String: Any]] in
+      let services = await T3DirectDiscovery.scan()
+      return services.map { service in
+        let txtData = (try? JSONSerialization.data(withJSONObject: service.txt, options: [.sortedKeys]))
+          ?? Data("{}".utf8)
+        return [
+          "name": service.name,
+          "serviceType": service.serviceType,
+          "serviceDomain": service.serviceDomain,
+          "serviceInterface": service.serviceInterface,
+          "connectAddress": service.connectAddress,
+          "host": service.host,
+          "port": service.port,
+          "txtJson": String(data: txtData, encoding: .utf8) ?? "{}",
+          "transport": service.transport,
+        ]
+      }
+    }
+
+    AsyncFunction("sendDirectHttp") { (requestJson: String, body: Data) async throws -> [String: Any] in
+      guard let requestData = requestJson.data(using: .utf8),
+        let object = try JSONSerialization.jsonObject(with: requestData) as? [String: Any]
+      else {
+        throw T3DirectTransportError.invalidRequest
+      }
+      func text(_ key: String) -> String {
+        object[key] as? String ?? ""
+      }
+      let route = T3DirectRoute(
+        hostKeyFingerprint: text("hostKeyFingerprint"),
+        tlsTrust: text("tlsTrust"),
+        transport: text("transport"),
+        serviceName: text("serviceName"),
+        serviceType: text("serviceType"),
+        serviceDomain: text("serviceDomain"),
+        serviceInterface: text("serviceInterface"),
+        connectAddress: text("connectAddress")
+      )
+      let headers = try self.directHeaders(text("headersJson"))
+      let request = T3DirectHTTPRequest(
+        url: text("url"),
+        method: text("method"),
+        headers: headers,
+        body: body,
+        route: route
+      )
+      let response = try await T3DirectTransport.sendHTTP(request)
+      let headersData = (try? JSONSerialization.data(
+        withJSONObject: response.headers,
+        options: [.sortedKeys]
+      )) ?? Data("{}".utf8)
+      return [
+        "status": response.status,
+        "statusText": response.statusText,
+        "headersJson": String(data: headersData, encoding: .utf8) ?? "{}",
+        "body": response.body,
+        "url": response.url,
+      ]
+    }
+
     OnDestroy {
+      let directConnections = self.withLock { Array(self.connections.values) }
+      for connection in directConnections {
+        connection.directSocket?.close()
+      }
       self.session?.invalidateAndCancel()
     }
   }
@@ -102,6 +215,73 @@ public final class T3WebSocketModule: Module {
     lock.lock()
     defer { lock.unlock() }
     return body()
+  }
+
+  private func directHeaders(_ raw: String) throws -> [String: String] {
+    guard let data = raw.data(using: .utf8),
+      let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+    else {
+      throw T3DirectTransportError.invalidRequest
+    }
+    var headers: [String: String] = [:]
+    for (name, value) in object {
+      guard let text = value as? String else {
+        throw T3DirectTransportError.invalidRequest
+      }
+      headers[name] = text
+    }
+    return headers
+  }
+
+  private func directOpened(_ connection: Connection) {
+    let live = withLock { !connection.finished }
+    guard live else { return }
+    sendEvent("open", ["id": connection.id])
+  }
+
+  private func directMessage(_ connection: Connection, text: String) {
+    let live = withLock { !connection.finished }
+    guard live else { return }
+    sendEvent("message", ["id": connection.id, "text": text])
+  }
+
+  private func directMessage(_ connection: Connection, data: Data) {
+    let live = withLock { !connection.finished }
+    guard live else { return }
+    sendEvent("message", ["id": connection.id, "data": data])
+  }
+
+  private func directError(_ connection: Connection, message: String) {
+    let live = withLock { () -> Bool in
+      guard !connection.finished else { return false }
+      if connection.failure == nil { connection.failure = message }
+      return true
+    }
+    guard live else { return }
+    sendEvent("error", ["id": connection.id, "message": message])
+  }
+
+  private func directClosed(_ connection: Connection) {
+    let (requested, failure) = withLock {
+      (connection.requestedCloseCode, connection.failure)
+    }
+    finishDirect(
+      connection,
+      code: requested ?? (failure == nil ? 1005 : 1006),
+      reason: "",
+      clean: requested != nil
+    )
+  }
+
+  private func finishDirect(_ connection: Connection, code: Int, reason: String, clean: Bool) {
+    let first = withLock { () -> Bool in
+      guard !connection.finished else { return false }
+      connection.finished = true
+      connections.removeValue(forKey: connection.id)
+      return true
+    }
+    guard first else { return }
+    sendEvent("close", ["id": connection.id, "code": code, "reason": reason, "wasClean": clean])
   }
 
   private func receive(on connection: Connection, task: URLSessionWebSocketTask) {

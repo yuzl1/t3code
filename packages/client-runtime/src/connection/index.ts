@@ -1,6 +1,15 @@
 export { setBackgroundUse } from "./backgroundUse.ts";
 export * from "./catalog.ts";
 export * from "./diagnosis.ts";
+export * as EnvironmentDiscovery from "./discovery.ts";
+export * as DirectDiscoverySource from "./directDiscovery.ts";
+export {
+  ENVIRONMENT_DISCOVERY_PROTOCOL_VERSION,
+  ENVIRONMENT_DISCOVERY_SERVICE_TYPE,
+  parseDiscoveredEnvironmentService,
+  type DiscoveredEnvironmentService,
+  type DiscoveryOutcome,
+} from "./discovery.ts";
 export * as Connectivity from "./connectivity.ts";
 export * as CredentialStore from "./credentialStore.ts";
 export { type ConnectionDriverProgress, type EnvironmentConnectionLease } from "./driver.ts";

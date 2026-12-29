@@ -22,6 +22,7 @@ import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as Socket from "effect/socket/Socket";
 
 import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
+import * as DirectTransport from "../platform/directTransport.ts";
 import { makeWsRpcProtocolClient, PING_TIMEOUT } from "../rpc/protocol.ts";
 import {
   isLegacyUpdateHandoffLoss,
@@ -31,13 +32,16 @@ import {
 import * as RelayEnvironmentDiscovery from "../relay/discovery.ts";
 import * as ConnectionResolver from "./resolver.ts";
 import * as EnvironmentRegistry from "./registry.ts";
+import { resolveRouteTlsTrustCandidates, serviceRouteForProfile } from "./catalog.ts";
 import {
   connectionRoutes,
+  directServiceKey,
   hasRelayRoute,
   routeEntry,
   routeHttpBaseUrl,
   usableRoutes,
 } from "./routes.ts";
+import type { DirectServiceRoute } from "./model.ts";
 
 // A v1 host restarting into v2 runs migrations before its descriptor answers again.
 const OUTDATED_HOST_RESTART_TIMEOUT = Duration.minutes(4);
@@ -87,7 +91,20 @@ export const updateOutdatedHost = Effect.fn("clientRuntime.connection.updateOutd
     const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
     const webSocketConstructor = yield* Socket.WebSocketConstructor;
     const httpClient = yield* HttpClient.HttpClient;
+    const directTransport = yield* DirectTransport.DirectTransport;
     const { entry, prepared, descriptor } = yield* reachOutdatedHost(environmentId);
+    const directTarget = {
+      httpBaseUrl: prepared.httpBaseUrl,
+      ...(prepared.hostKeyFingerprint === undefined
+        ? {}
+        : { hostKeyFingerprint: prepared.hostKeyFingerprint }),
+      ...(prepared.tlsTrust === undefined ? {} : { tlsTrust: prepared.tlsTrust }),
+      ...(prepared.transport === undefined ? {} : { transport: prepared.transport }),
+      ...(prepared.service === undefined ? {} : { service: prepared.service }),
+    };
+    const socketConstructor = DirectTransport.needsRouteAwareDirectTransport(directTarget)
+      ? yield* directTransport.webSocketConstructorFor(directTarget, webSocketConstructor)
+      : webSocketConstructor;
     // Discovery still holds the old relay descriptor and would re-block the
     // environment from it, so replace that before clearing the block.
     const clearBlock = Effect.gen(function* () {
@@ -136,7 +153,7 @@ export const updateOutdatedHost = Effect.fn("clientRuntime.connection.updateOutd
                   openTimeout: SOCKET_OPEN_TIMEOUT,
                   ...(prepared.socketHeaders ? { headers: prepared.socketHeaders } : {}),
                 }).pipe(
-                  Layer.provide(Layer.succeed(Socket.WebSocketConstructor, webSocketConstructor)),
+                  Layer.provide(Layer.succeed(Socket.WebSocketConstructor, socketConstructor)),
                 ),
                 RpcSerialization.layerJson,
               ),
@@ -208,22 +225,76 @@ export const updateOutdatedHost = Effect.fn("clientRuntime.connection.updateOutd
     ).pipe(Effect.mapError(localizeServerSelfUpdateError));
 
     yield* onStage("resuming");
-    const pollUrls = [
-      prepared.httpBaseUrl,
-      ...connectionRoutes(entry).flatMap((route) => routeHttpBaseUrl(route) ?? []),
-    ].filter((url, index, all) => all.indexOf(url) === index);
+    const pollTargets = new Map<
+      string,
+      {
+        readonly httpBaseUrl: string;
+        readonly hostKeyFingerprint?: string | undefined;
+        readonly tlsTrust?: "pinned-host" | "system-ca" | undefined;
+        readonly transport?: "lan" | "usb" | "awdl" | "tailnet" | "remote" | undefined;
+        readonly service?: DirectServiceRoute | undefined;
+      }
+    >();
+    const addTarget = (target: {
+      readonly httpBaseUrl: string;
+      readonly hostKeyFingerprint?: string | undefined;
+      readonly tlsTrust?: "pinned-host" | "system-ca" | undefined;
+      readonly transport?: "lan" | "usb" | "awdl" | "tailnet" | "remote" | undefined;
+      readonly service?: DirectServiceRoute | undefined;
+    }) => {
+      const key = JSON.stringify([
+        target.httpBaseUrl,
+        target.tlsTrust ?? null,
+        target.transport ?? null,
+        directServiceKey(target.service),
+      ]);
+      if (!pollTargets.has(key)) pollTargets.set(key, target);
+    };
+    addTarget({
+      httpBaseUrl: prepared.httpBaseUrl,
+      ...(prepared.hostKeyFingerprint === undefined
+        ? {}
+        : { hostKeyFingerprint: prepared.hostKeyFingerprint }),
+      ...(prepared.tlsTrust === undefined ? {} : { tlsTrust: prepared.tlsTrust }),
+      ...(prepared.transport === undefined ? {} : { transport: prepared.transport }),
+      ...(prepared.service === undefined ? {} : { service: prepared.service }),
+    });
+    for (const route of connectionRoutes(entry)) {
+      const httpBaseUrl = routeHttpBaseUrl(route);
+      const profile = Option.getOrNull(route.profile);
+      if (httpBaseUrl === null) continue;
+      if (profile?._tag !== "BearerConnectionProfile") {
+        addTarget({ httpBaseUrl });
+        continue;
+      }
+      const service = serviceRouteForProfile(profile);
+      for (const tlsTrust of resolveRouteTlsTrustCandidates(profile)) {
+        addTarget({
+          httpBaseUrl,
+          ...(profile.hostKeyFingerprint === undefined
+            ? {}
+            : { hostKeyFingerprint: profile.hostKeyFingerprint }),
+          tlsTrust,
+          ...(profile.transport === undefined ? {} : { transport: profile.transport }),
+          ...(service === undefined ? {} : { service }),
+        });
+      }
+    }
     const resumed = yield* Effect.firstSuccessOf(
-      pollUrls.map((httpBaseUrl) =>
-        fetchRemoteEnvironmentDescriptor({ httpBaseUrl }).pipe(
+      [...pollTargets.values()].map((target) =>
+        fetchRemoteEnvironmentDescriptor({ httpBaseUrl: target.httpBaseUrl }).pipe(
           Effect.filterOrFail(
             (descriptor) =>
               descriptor.environmentId === environmentId && isCompatibleDescriptor(descriptor),
             () => "not-ready" as const,
           ),
+          Effect.provideServiceEffect(
+            HttpClient.HttpClient,
+            directTransport.httpClientFor(target, httpClient),
+          ),
         ),
       ),
     ).pipe(
-      Effect.provideService(HttpClient.HttpClient, httpClient),
       Effect.option,
       Effect.repeat({
         schedule: Schedule.spaced(Duration.seconds(1)),

@@ -13,6 +13,13 @@ import { installNotificationBadge } from "./methods/notificationBadge.ts";
 import { getClientSettings, setClientSettings } from "./methods/clientSettings.ts";
 import { getConnectionCatalog, setConnectionCatalog } from "./methods/connectionCatalog.ts";
 import {
+  closeDirectWebSocket,
+  openDirectWebSocket,
+  scanDirectEnvironments,
+  sendDirectHttp,
+  sendDirectWebSocket,
+} from "./methods/directEnvironment.ts";
+import {
   getHostEnvironmentId,
   getLocalEnvironmentEnabled,
   setLocalEnvironmentEnabled,
@@ -152,6 +159,11 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
   yield* ipc.handle(setConnectionCatalog);
 
   yield* ipc.handle(discoverSshHosts);
+  yield* ipc.handle(scanDirectEnvironments);
+  yield* ipc.handle(sendDirectHttp);
+  yield* ipc.handle(openDirectWebSocket);
+  yield* ipc.handle(sendDirectWebSocket);
+  yield* ipc.handle(closeDirectWebSocket);
   yield* ipc.handle(resolveSshHost);
   yield* ipc.handle(ensureSshEnvironment);
   yield* ipc.handle(disconnectSshEnvironment);

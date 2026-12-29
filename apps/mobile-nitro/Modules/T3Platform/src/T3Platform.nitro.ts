@@ -8,6 +8,48 @@ export interface NetworkPath {
   readonly kind: string;
 }
 
+/** A `_t3code._tcp` service found by the platform's peer-to-peer Bonjour browser. */
+export interface ScannedDirectEnvironment {
+  readonly name: string;
+  readonly serviceType: string;
+  readonly serviceDomain: string;
+  readonly serviceInterface: string;
+  readonly connectAddress: string;
+  readonly host: string;
+  readonly port: number;
+  /** TXT keys and values as a JSON object. */
+  readonly txtJson: string;
+  /** `lan`, `usb`, or `awdl`. */
+  readonly transport: string;
+}
+
+/** A request that must use a specific LAN, USB, AWDL, or pinned-host TLS route. */
+export interface DirectHttpRequest {
+  readonly url: string;
+  readonly method: string;
+  /** HTTP request headers as a JSON object. */
+  readonly headersJson: string;
+  readonly hostKeyFingerprint: string;
+  /** `pinned-host` or `system-ca`; empty when no special trust handling is needed. */
+  readonly tlsTrust: string;
+  /** `lan`, `usb`, `awdl`, `remote`, `tailnet`, or empty. */
+  readonly transport: string;
+  readonly serviceName: string;
+  readonly serviceType: string;
+  readonly serviceDomain: string;
+  readonly serviceInterface: string;
+  readonly connectAddress: string;
+}
+
+export interface DirectHttpResponse {
+  readonly status: number;
+  readonly statusText: string;
+  /** Response headers as a JSON object, with duplicate values joined by a comma. */
+  readonly headersJson: string;
+  readonly body: ArrayBuffer;
+  readonly url: string;
+}
+
 /** What the relay needs to know about this build to reach it with pushes. */
 export interface AppBuild {
   readonly bundleId: string;
@@ -171,6 +213,15 @@ export declare class T3Platform extends HybridObject {
 
   /** Calls `listener` with each network path change, including interface moves; `undefined` removes it. */
   setNetworkPathListener(listener: ((path: NetworkPath) => void) | undefined): void;
+
+  /**
+   * Scans `_t3code._tcp` with Bonjour/NSD and peer-to-peer discovery enabled. The caller still
+   * verifies the returned TXT metadata against a paired host key before using a route.
+   */
+  scanDirectEnvironments(): Promise<ScannedDirectEnvironment[]>;
+
+  /** Performs one HTTP request over a route selected by the direct transport. */
+  sendDirectHttp(request: DirectHttpRequest, body: ArrayBuffer): Promise<DirectHttpResponse>;
 
   /** Opens `url` with the system (Safari or the app that claims it); resolves whether it opened. */
   openURL(url: string): Promise<boolean>;

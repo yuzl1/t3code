@@ -103,6 +103,10 @@ const EnvServerConfig = Config.all({
     Config.map(Option.getOrUndefined),
   ),
   port: Config.Port("T3CODE_PORT").pipe(Config.option, Config.map(Option.getOrUndefined)),
+  directPort: Config.Port("T3CODE_DIRECT_PORT").pipe(
+    Config.option,
+    Config.map(Option.getOrUndefined),
+  ),
   host: Config.String("T3CODE_HOST").pipe(Config.option, Config.map(Option.getOrUndefined)),
   t3Home: Config.String("T3CODE_HOME").pipe(Config.option, Config.map(Option.getOrUndefined)),
   devUrl: Config.URL("VITE_DEV_SERVER_URL").pipe(Config.option, Config.map(Option.getOrUndefined)),
@@ -165,6 +169,7 @@ const DevAuthTokenConfig = Config.Redacted("T3CODE_DEV_AUTH_TOKEN").pipe(
 export interface CliServerFlags {
   readonly mode: Option.Option<ServerConfig.RuntimeMode>;
   readonly port: Option.Option<number>;
+  readonly directPort?: Option.Option<number>;
   readonly host: Option.Option<string>;
   readonly baseDir: Option.Option<string>;
   readonly cwd: Option.Option<string>;
@@ -239,6 +244,7 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
   const normalizedFlags = {
     mode: flags.mode ?? Option.none(),
     port: flags.port ?? Option.none(),
+    directPort: flags.directPort ?? Option.none(),
     host: flags.host ?? Option.none(),
     baseDir: flags.baseDir ?? Option.none(),
     cwd: flags.cwd ?? Option.none(),
@@ -423,6 +429,10 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
       },
     },
   );
+  const directPort = Option.getOrElse(
+    resolveOptionPrecedence(normalizedFlags.directPort, Option.fromUndefinedOr(env.directPort)),
+    () => ServerConfig.DEFAULT_DIRECT_PORT,
+  );
   const logLevel = Option.getOrElse(cliLogLevel, () => env.logLevel);
 
   const otel = yield* OtelEnvironment.load;
@@ -482,6 +492,7 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
     otelEnvironment: otel,
     mode,
     port,
+    directPort,
     cwd,
     baseDir,
     ...derivedPaths,

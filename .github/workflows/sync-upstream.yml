@@ -1,0 +1,101 @@
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream-main
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository != 'pingdotgg/t3code'
+    name: Merge, build, and push
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      base_sha: ${{ steps.merge.outputs.base_sha }}
+      merged_sha: ${{ steps.merge.outputs.merged_sha }}
+      merged: ${{ steps.merge.outputs.merged }}
+    steps:
+      - name: Checkout fork main
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Merge upstream main
+        id: merge
+        env:
+          UPSTREAM_REPOSITORY: pingdotgg/t3code
+        run: |
+          set -euo pipefail
+          base_sha="$(git rev-parse HEAD)"
+          echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
+          git remote add upstream "https://github.com/${UPSTREAM_REPOSITORY}.git" 2>/dev/null || \
+            git remote set-url upstream "https://github.com/${UPSTREAM_REPOSITORY}.git"
+          git fetch --no-tags upstream main
+          upstream_sha="$(git rev-parse upstream/main)"
+          echo "upstream_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor "$upstream_sha" HEAD; then
+            echo "Fork main already contains ${upstream_sha}."
+            echo "merged=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git merge --no-ff --no-edit "$upstream_sha"
+          merged_sha="$(git rev-parse HEAD)"
+          echo "merged_sha=$merged_sha" >> "$GITHUB_OUTPUT"
+          echo "merged=true" >> "$GITHUB_OUTPUT"
+
+      - name: Setup build dependencies
+        if: steps.merge.outputs.merged == 'true'
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter=t3... --filter=@t3tools/web... --filter=@t3tools/desktop... --filter=@t3tools/scripts...
+          save-pnpm-store: "false"
+
+      - name: Load public configuration
+        if: steps.merge.outputs.merged == 'true'
+        run: cp .env.example .env
+
+      - name: Build merged workspace
+        if: steps.merge.outputs.merged == 'true'
+        env:
+          T3CODE_TELEMETRY_CHANNEL: dev
+        run: vp run build:desktop:bundle
+
+      - name: Push fast-forward merge
+        if: steps.merge.outputs.merged == 'true'
+        env:
+          BASE_SHA: ${{ steps.merge.outputs.base_sha }}
+          MERGED_SHA: ${{ steps.merge.outputs.merged_sha }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          remote_url="https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --no-tags "$remote_url" main
+          current_sha="$(git rev-parse FETCH_HEAD)"
+          if [ "$current_sha" != "$BASE_SHA" ]; then
+            echo "::error::Fork main moved from ${BASE_SHA} to ${current_sha} while syncing; refusing to push."
+            exit 1
+          fi
+          git push "$remote_url" "${MERGED_SHA}:refs/heads/main"
+
+  release:
+    name: Release fork macOS
+    needs: sync
+    if: github.repository != 'pingdotgg/t3code' && needs.sync.outputs.merged == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/fork-release-macos.yml
+    secrets: inherit
+    with:
+      ref: ${{ needs.sync.outputs.merged_sha }}

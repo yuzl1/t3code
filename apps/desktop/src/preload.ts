@@ -1,5 +1,8 @@
 import type {
   DesktopBridge,
+  DesktopDirectWebSocketData,
+  DesktopDirectWebSocketEvent,
+  DesktopDirectWebSocketIpcEvent,
   DesktopPreviewAnnotationVoiceEvent,
   DesktopPreviewFindResultEvent,
   DesktopPreviewOpenLinkEvent,
@@ -47,6 +50,19 @@ try {
 
 // oxlint-disable-next-line t3code/no-global-process-runtime -- Electron exposes the client platform in its sandboxed preload process.
 const clientPlatform = process.platform;
+// oxlint-disable-next-line effecttsgo/crypto-random-uuid -- The sandboxed preload has no Effect runtime.
+const directClientId = globalThis.crypto.randomUUID();
+const directWebSocketListeners = new Set<(event: DesktopDirectWebSocketEvent) => void>();
+
+ipcRenderer.on(IpcChannels.DIRECT_WEB_SOCKET_EVENT_CHANNEL, (_event, raw: unknown) => {
+  if (typeof raw !== "object" || raw === null) return;
+  const event = raw as Partial<DesktopDirectWebSocketIpcEvent>;
+  if (event.clientId !== directClientId || typeof event.connectionId !== "string") return;
+  const { clientId: _clientId, ...rendererEvent } = raw as DesktopDirectWebSocketIpcEvent;
+  for (const listener of directWebSocketListeners) {
+    listener(rendererEvent);
+  }
+});
 
 if (clientPlatform === "darwin") {
   // Native buttons ignore Chromium zoom; reserve native points even after reload.
@@ -212,6 +228,30 @@ contextBridge.exposeInMainWorld("desktopBridge", {
       IpcChannels.SET_CONNECTION_CATALOG_CHANNEL,
       sshTunnelClaim === undefined ? catalog : { catalog, sshTunnelClaim },
     ),
+  scanDirectEnvironments: () => ipcRenderer.invoke(IpcChannels.SCAN_DIRECT_ENVIRONMENTS_CHANNEL),
+  sendDirectHttp: (request) => ipcRenderer.invoke(IpcChannels.SEND_DIRECT_HTTP_CHANNEL, request),
+  openDirectWebSocket: (input) =>
+    ipcRenderer.invoke(IpcChannels.OPEN_DIRECT_WEB_SOCKET_CHANNEL, {
+      ...input,
+      clientId: directClientId,
+    }),
+  sendDirectWebSocket: (connectionId, data: DesktopDirectWebSocketData) =>
+    ipcRenderer.invoke(IpcChannels.SEND_DIRECT_WEB_SOCKET_CHANNEL, {
+      clientId: directClientId,
+      connectionId,
+      data,
+    }),
+  closeDirectWebSocket: (connectionId) =>
+    ipcRenderer.invoke(IpcChannels.CLOSE_DIRECT_WEB_SOCKET_CHANNEL, {
+      clientId: directClientId,
+      connectionId,
+    }),
+  onDirectWebSocketEvent: (listener) => {
+    directWebSocketListeners.add(listener);
+    return () => {
+      directWebSocketListeners.delete(listener);
+    };
+  },
   discoverSshHosts: () => ipcRenderer.invoke(IpcChannels.DISCOVER_SSH_HOSTS_CHANNEL),
   resolveSshHost: (alias) => ipcRenderer.invoke(IpcChannels.RESOLVE_SSH_HOST_CHANNEL, alias),
   ensureSshEnvironment: async (target, options) =>

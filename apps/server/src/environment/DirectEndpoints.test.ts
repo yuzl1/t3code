@@ -184,6 +184,112 @@ describe("resolveBoundEndpoints", () => {
   });
 });
 
+describe("withDirectTransport", () => {
+  const identity = {
+    hostKeyFingerprint: "a".repeat(64),
+    certificateFingerprint: "b".repeat(64),
+    tlsPort: 7455,
+  };
+
+  it("moves bound HTTP routes onto the pinned TLS port", () => {
+    expect(
+      DirectEndpoints.withDirectTransport(
+        [
+          { kind: "lan", httpBaseUrl: "http://192.168.1.10:3773/" },
+          { kind: "tailnet", httpBaseUrl: "http://100.101.102.103:3773/" },
+        ],
+        { identity },
+      ),
+    ).toEqual([
+      {
+        kind: "lan",
+        httpBaseUrl: "https://192.168.1.10:7455/",
+        hostKeyFingerprint: identity.hostKeyFingerprint,
+        tlsTrust: "pinned-host",
+      },
+      {
+        kind: "tailnet",
+        httpBaseUrl: "https://100.101.102.103:7455/",
+        hostKeyFingerprint: identity.hostKeyFingerprint,
+        tlsTrust: "pinned-host",
+      },
+    ]);
+  });
+
+  it("adds only normalized, unique user-supplied HTTPS addresses when Remote Access is on", () => {
+    const lan = { kind: "lan" as const, httpBaseUrl: "http://192.168.1.10:3773/" };
+    expect(
+      DirectEndpoints.withDirectTransport([lan], {
+        identity,
+        remoteAccessEnabled: false,
+        remoteAccessAddresses: ["https://mac.example.com"],
+      }),
+    ).toEqual([
+      {
+        ...lan,
+        httpBaseUrl: "https://192.168.1.10:7455/",
+        hostKeyFingerprint: identity.hostKeyFingerprint,
+        tlsTrust: "pinned-host",
+      },
+    ]);
+    expect(
+      DirectEndpoints.withDirectTransport([lan], {
+        identity,
+        remoteAccessEnabled: true,
+        remoteAccessAddresses: [
+          "https://mac.example.com",
+          "https://mac.example.com/",
+          "http://mac.example.com",
+          "https://user:password@mac.example.com",
+          "https://mac.example.com/path",
+          "https://mac.example.com/?query=1",
+          "https://mac.example.com/#fragment",
+          "not-a-url",
+        ],
+      }),
+    ).toEqual([
+      {
+        ...lan,
+        httpBaseUrl: "https://192.168.1.10:7455/",
+        hostKeyFingerprint: identity.hostKeyFingerprint,
+        tlsTrust: "pinned-host",
+      },
+      {
+        kind: "remote",
+        httpBaseUrl: "https://mac.example.com/",
+        hostKeyFingerprint: identity.hostKeyFingerprint,
+      },
+    ]);
+  });
+
+  it("keeps public CA endpoints verified by the system trust store", () => {
+    expect(
+      DirectEndpoints.withDirectTransport(
+        [{ kind: "tailnet", httpBaseUrl: "https://mac.tail1234.ts.net/" }],
+        { identity },
+      ),
+    ).toEqual([
+      {
+        kind: "tailnet",
+        httpBaseUrl: "https://mac.tail1234.ts.net/",
+        tlsTrust: "system-ca",
+      },
+    ]);
+  });
+
+  it("leaves endpoints untouched and publishes no remote addresses without a host identity", () => {
+    const endpoints: ReadonlyArray<ServerDirectEndpoint> = [
+      { kind: "lan", httpBaseUrl: "http://192.168.1.10:3773/" },
+    ];
+    expect(
+      DirectEndpoints.withDirectTransport(endpoints, {
+        remoteAccessEnabled: true,
+        remoteAccessAddresses: ["https://mac.example.com"],
+      }),
+    ).toBe(endpoints);
+  });
+});
+
 const TAILSCALE_STATUS_JSON = JSON.stringify({
   Self: { DNSName: "bb-1.tail1234.ts.net.", TailscaleIPs: ["100.64.1.2"] },
 });

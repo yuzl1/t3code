@@ -427,6 +427,7 @@ const makePairServerConfig = Effect.fn(function* (input: {
     otelEnvironment: OtelEnvironment.none,
     mode: "web",
     port: state.port,
+    directPort: 0,
     host: state.host,
     cwd: process.cwd(),
     baseDir,

@@ -59,6 +59,7 @@ import { DESKTOP_RENDERER_ORIGINS } from "../httpCors.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedLimits from "../policy/managedLimits.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import { isLoopbackPeerRequest } from "./utils.ts";
 import {
   MCP_APPROVAL_SUBJECT_PREFIX,
   PEER_LINK_PAIRING_SUBJECT_PREFIX,
@@ -530,6 +531,7 @@ export class EnvironmentAuth extends Context.Service<
       credential: string,
       requestMetadata: AuthClientMetadata,
       previousSessionToken?: string,
+      options?: { readonly allowDesktopBootstrap?: boolean },
     ) => Effect.Effect<
       {
         readonly response: AuthBrowserSessionResult;
@@ -549,6 +551,7 @@ export class EnvironmentAuth extends Context.Service<
           void,
           ServerAuthInvalidCredentialError | ServerAuthInternalError
         >;
+        readonly allowDesktopBootstrap?: boolean;
       },
     ) => Effect.Effect<
       AuthAccessTokenResult,
@@ -964,6 +967,13 @@ export const make = Effect.gen(function* () {
     }
     return authenticateToken(credential.token).pipe(
       Effect.flatMap((session) => {
+        if (session.subject === "desktop-bootstrap" && !isLoopbackPeerRequest(request)) {
+          return Effect.fail(
+            new ServerAuthInvalidCredentialError({
+              diagnostic: "Desktop bootstrap sessions are only accepted from loopback.",
+            }),
+          );
+        }
         if (session.proofKeyThumbprint) {
           if (!dpopToken || dpopToken !== credential.token) {
             return Effect.fail(
@@ -1043,7 +1053,7 @@ export const make = Effect.gen(function* () {
 
   const createBrowserSession: EnvironmentAuth["Service"]["createBrowserSession"] = Effect.fn(
     "EnvironmentAuth.createBrowserSession",
-  )(function* (credential, requestMetadata, previousSessionToken) {
+  )(function* (credential, requestMetadata, previousSessionToken, options) {
     if (devAuth?.matches(credential)) {
       return yield* sessions.verify(credential).pipe(
         mapSessionVerificationErrors,
@@ -1064,6 +1074,16 @@ export const make = Effect.gen(function* () {
         ),
         Effect.withSpan("EnvironmentAuth.createBrowserSession"),
       );
+    }
+    if (
+      options?.allowDesktopBootstrap !== true &&
+      (yield* bootstrapCredentials
+        .isDesktopBootstrapCredential(credential)
+        .pipe(Effect.mapError((cause) => new ServerAuthInvalidCredentialError({ cause }))))
+    ) {
+      return yield* new ServerAuthInvalidCredentialError({
+        diagnostic: "Desktop bootstrap credentials are only accepted from loopback.",
+      });
     }
     const revocationsAtStart = yield* Ref.get(otherSessionRevocations);
     const previousSession =
@@ -1110,25 +1130,37 @@ export const make = Effect.gen(function* () {
   > & {
     readonly method: PairingGrantStore.BootstrapGrant["method"] | "reusable-dev-token";
   };
-  const resolveBootstrapGrant = (
+  const resolveBootstrapGrant = Effect.fn("EnvironmentAuth.resolveBootstrapGrant")(function* (
     credential: string,
     input?: {
       readonly proofKeyThumbprint?: string;
       readonly requestedScopes?: ReadonlyArray<AuthEnvironmentScope>;
       readonly requiredScopes?: ReadonlyArray<AuthEnvironmentScope>;
       readonly allowedSubject?: string;
+      readonly allowDesktopBootstrap?: boolean;
       /** Shown to approvers when the credential waits on T3 Connect device approval. */
       readonly requestMetadata?: AuthClientMetadata;
     },
-  ): Effect.Effect<
+  ): Effect.fn.Return<
     ResolvedBootstrapGrant,
     | ServerAuthInvalidCredentialError
     | ServerAuthInternalError
     | ServerAuthScopeNotGrantedError
     | ServerAuthConnectApprovalPendingError
-  > => {
+  > {
+    if (input?.allowDesktopBootstrap === false) {
+      const isDesktop = yield* bootstrapCredentials
+        .isDesktopBootstrapCredential(credential)
+        .pipe(Effect.mapError((cause) => new ServerAuthInvalidCredentialError({ cause })));
+      if (isDesktop) {
+        return yield* new ServerAuthInvalidCredentialError({
+          diagnostic: "Desktop bootstrap credentials are only accepted from loopback.",
+        });
+      }
+    }
     if (!devAuth?.matches(credential)) {
-      return bootstrapCredentials.consume(credential, input).pipe(
+      const { allowDesktopBootstrap: _allowDesktopBootstrap, ...consumeInput } = input ?? {};
+      return yield* bootstrapCredentials.consume(credential, consumeInput).pipe(
         Effect.catchTags({
           BootstrapCredentialConnectApprovalPendingError: (pending) =>
             recordConnectRequest(pending.pairingLinkId, input?.requestMetadata).pipe(
@@ -1145,7 +1177,7 @@ export const make = Effect.gen(function* () {
         ),
       );
     }
-    return sessions.verify(credential).pipe(
+    return yield* sessions.verify(credential).pipe(
       mapSessionVerificationErrors,
       Effect.filterOrFail(
         (session) =>
@@ -1162,7 +1194,7 @@ export const make = Effect.gen(function* () {
           }) satisfies ResolvedBootstrapGrant,
       ),
     );
-  };
+  });
 
   const toAccessTokenResult = (session: SessionStore.IssuedSession) =>
     DateTime.now.pipe(
@@ -1682,6 +1714,11 @@ export const make = Effect.gen(function* () {
           const session = yield* sessions
             .verifyWebSocketToken(websocketTicket)
             .pipe(mapSessionVerificationErrors, Effect.flatMap(rejectMcpClientAudience));
+          if (session.subject === "desktop-bootstrap" && !isLoopbackPeerRequest(request)) {
+            return yield* new ServerAuthInvalidCredentialError({
+              diagnostic: "Desktop bootstrap sessions are only accepted from loopback.",
+            });
+          }
           if (session.audience !== undefined && session.audience !== use) {
             return yield* new ServerAuthInvalidCredentialError({
               diagnostic: `WebSocket ticket was issued for the ${session.audience} route.`,

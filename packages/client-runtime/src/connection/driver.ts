@@ -1,4 +1,7 @@
 import { msg } from "gt-i18n";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
+import type { DirectTlsTrust, ServerDirectEndpointKind } from "@t3tools/contracts/server";
 import { translatableDetail } from "../errors/translatable.ts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -10,11 +13,17 @@ import * as Scope from "effect/Scope";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 
-import type { ConnectionCatalogEntry, ConnectionRoute } from "./catalog.ts";
+import {
+  type ConnectionCatalogEntry,
+  type ConnectionRoute,
+  resolveRouteTlsTrustCandidates,
+  serviceRouteForProfile,
+} from "./catalog.ts";
 import type {
   ConnectionAttemptError,
   ConnectionAttemptStage,
   ConnectionTarget,
+  DirectServiceRoute,
   PreparedConnection,
 } from "./model.ts";
 import { ConnectionTransientError } from "./model.ts";
@@ -32,8 +41,10 @@ import {
 } from "./routes.ts";
 import { issueRemoteWebSocketTicket } from "../authorization/remote.ts";
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
+import * as DirectTransport from "../platform/directTransport.ts";
 import * as RpcSession from "../rpc/session.ts";
 import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
+import { verifyRemoteHostIdentity } from "./hostIdentity.ts";
 
 export type ConnectionDriverProgress =
   | {
@@ -370,36 +381,103 @@ export const make = Effect.gen(function* () {
   const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
   const routeOrder = yield* ConnectionRouteOrder;
   const httpClient = yield* HttpClient.HttpClient;
+  const directTransport = yield* DirectTransport.DirectTransport;
 
   // The descriptor is public, so this sends no credential to whatever
   // answers at a saved LAN address on a different network.
-  const checkDescriptor = (httpBaseUrl: string, environmentId: string, keepsItsHost: boolean) =>
-    fetchRemoteEnvironmentDescriptor({
+  const checkDescriptor = Effect.fn("ConnectionDriver.checkDescriptor")(function* (
+    httpBaseUrl: string,
+    environmentId: EnvironmentId,
+    keepsItsHost: boolean,
+    expectedHostKeyFingerprint?: string,
+    tlsTrustCandidates: ReadonlyArray<DirectTlsTrust | undefined> = [undefined],
+    transport?: ServerDirectEndpointKind,
+    service?: DirectServiceRoute,
+  ) {
+    if (
+      expectedHostKeyFingerprint !== undefined &&
+      !httpBaseUrl.startsWith("https:") &&
+      !/^(localhost|127\.0\.0\.1|\[::1\])$/.test(new URL(httpBaseUrl).hostname)
+    ) {
+      return "silent" satisfies RouteCheck;
+    }
+    let accepted: Option.Option<ExecutionEnvironmentDescriptor> = Option.none();
+    for (const tlsTrust of tlsTrustCandidates) {
+      const selectedHttpClient = yield* directTransport
+        .httpClientFor(
+          {
+            httpBaseUrl,
+            ...(expectedHostKeyFingerprint === undefined
+              ? {}
+              : { hostKeyFingerprint: expectedHostKeyFingerprint }),
+            ...(tlsTrust === undefined ? {} : { tlsTrust }),
+            ...(transport === undefined ? {} : { transport }),
+            ...(service === undefined ? {} : { service }),
+          },
+          httpClient,
+        )
+        .pipe(Effect.option);
+      if (Option.isNone(selectedHttpClient)) continue;
+      const endpointHttpClient = selectedHttpClient.value;
+      const verified = yield* verifyRemoteHostIdentity({
+        httpBaseUrl,
+        expectedEnvironmentId: environmentId,
+        timeoutMs: ROUTE_CHECK_TIMEOUT_MS,
+        ...(expectedHostKeyFingerprint === undefined ? {} : { expectedHostKeyFingerprint }),
+      }).pipe(
+        Effect.provideService(FetchHttpClient.RequestInit, { cache: "no-store" }),
+        Effect.provideService(HttpClient.HttpClient, endpointHttpClient),
+        Effect.option,
+      );
+      if (Option.isNone(verified)) continue;
+      const descriptor = yield* fetchRemoteEnvironmentDescriptor({
+        httpBaseUrl,
+        timeoutMs: ROUTE_CHECK_TIMEOUT_MS,
+        // Probe timeout is 2.5s while hedging waits 2s; a second request would only run for 500ms.
+        hedge: false,
+      }).pipe(
+        // A cached descriptor would answer for a host that cannot be reached.
+        Effect.provideService(FetchHttpClient.RequestInit, { cache: "no-store" }),
+        Effect.provideService(HttpClient.HttpClient, endpointHttpClient),
+        Effect.option,
+      );
+      if (Option.isSome(descriptor)) {
+        const value = descriptor.value;
+        const advertised = value.transportIdentity?.hostKeyFingerprint;
+        if (
+          value.environmentId === environmentId &&
+          (advertised === undefined || advertised === verified.value)
+        ) {
+          accepted = descriptor;
+          break;
+        }
+      }
+    }
+    yield* remote.rememberCheckedDescriptor(
       httpBaseUrl,
-      timeoutMs: ROUTE_CHECK_TIMEOUT_MS,
-      // Probe timeout is 2.5s while hedging waits 2s; a second request would only run for 500ms.
-      hedge: false,
-    }).pipe(
-      Effect.option,
-      // The connect this check leads to skips its own read. Every answer, even a
-      // failure, replaces what an older check remembered.
-      Effect.tap((descriptor) =>
-        remote.rememberCheckedDescriptor(httpBaseUrl, descriptor, keepsItsHost),
-      ),
-      Effect.map((descriptor): RouteCheck =>
-        Option.exists(descriptor, (value) => value.environmentId === environmentId)
-          ? "answered"
-          : "silent",
-      ),
-      // A cached descriptor would answer for a host that cannot be reached.
-      Effect.provideService(FetchHttpClient.RequestInit, { cache: "no-store" }),
-      Effect.provideService(HttpClient.HttpClient, httpClient),
+      accepted,
+      keepsItsHost,
+      transport,
+      service,
     );
+    return Option.isSome(accepted) ? ("answered" as const) : ("silent" as const);
+  });
 
   const checkRoute = (entry: ConnectionCatalogEntry, route: ConnectionRoute) => {
     const httpBaseUrl = routeHttpBaseUrl(route);
     if (httpBaseUrl === null) return Effect.succeed<RouteCheck>("unchecked");
-    return checkDescriptor(httpBaseUrl, entry.target.environmentId, routeKeepsItsHost(route)).pipe(
+    const profile = Option.getOrNull(route.profile);
+    return checkDescriptor(
+      httpBaseUrl,
+      entry.target.environmentId,
+      routeKeepsItsHost(route),
+      profile?._tag === "BearerConnectionProfile" ? profile.hostKeyFingerprint : undefined,
+      profile?._tag === "BearerConnectionProfile"
+        ? resolveRouteTlsTrustCandidates(profile)
+        : [undefined],
+      profile?._tag === "BearerConnectionProfile" ? profile.transport : undefined,
+      profile?._tag === "BearerConnectionProfile" ? serviceRouteForProfile(profile) : undefined,
+    ).pipe(
       Effect.withSpan("ConnectionDriver.checkRoute", {
         attributes: { "connection.target.kind": route.target._tag },
       }),
@@ -411,6 +489,10 @@ export const make = Effect.gen(function* () {
       prepared.httpBaseUrl,
       prepared.environmentId,
       prepared.httpBaseUrl.startsWith("https:"),
+      prepared.hostKeyFingerprint,
+      [prepared.tlsTrust],
+      prepared.transport,
+      prepared.service,
     ).pipe(
       Effect.withSpan("ConnectionDriver.checkHost", {
         attributes: { "connection.target.kind": prepared.target._tag },
@@ -421,33 +503,51 @@ export const make = Effect.gen(function* () {
     prepared: PreparedConnection,
     bearerToken: string,
     transportError: ConnectionAttemptError,
-  ) =>
+  ) => {
     // Direct-header WebSockets skip /api/auth/websocket-ticket on the happy path, so
     // an HTTP 401/403 upgrade rejection surfaces as a generic transport error until probed.
-    issueRemoteWebSocketTicket({
-      httpBaseUrl: prepared.httpBaseUrl,
-      bearerToken,
-      use: "rpc",
-      timeoutMs: ROUTE_CHECK_TIMEOUT_MS,
-    }).pipe(
-      Effect.mapError((error) =>
-        mapRemoteEnvironmentError(
-          error,
-          prepared.target._tag === "SshConnectionTarget" ? "ssh" : "direct",
-        ),
-      ),
-      Effect.provideService(HttpClient.HttpClient, httpClient),
-      Effect.matchEffect({
-        onSuccess: () => Effect.fail(transportError),
-        onFailure: (mapped) =>
-          Effect.fail(
-            mapped._tag === "ConnectionBlockedError" &&
-              (mapped.reason === "authentication" || mapped.reason === "permission")
-              ? mapped
-              : transportError,
+    const probe = (endpointHttpClient: HttpClient.HttpClient) =>
+      issueRemoteWebSocketTicket({
+        httpBaseUrl: prepared.httpBaseUrl,
+        bearerToken,
+        use: "rpc",
+        timeoutMs: ROUTE_CHECK_TIMEOUT_MS,
+      }).pipe(
+        Effect.mapError((error) =>
+          mapRemoteEnvironmentError(
+            error,
+            prepared.target._tag === "SshConnectionTarget" ? "ssh" : "direct",
           ),
-      }),
-    );
+        ),
+        Effect.provideService(HttpClient.HttpClient, endpointHttpClient),
+      );
+    return directTransport
+      .httpClientFor(
+        {
+          httpBaseUrl: prepared.httpBaseUrl,
+          ...(prepared.hostKeyFingerprint === undefined
+            ? {}
+            : { hostKeyFingerprint: prepared.hostKeyFingerprint }),
+          ...(prepared.tlsTrust === undefined ? {} : { tlsTrust: prepared.tlsTrust }),
+          ...(prepared.transport === undefined ? {} : { transport: prepared.transport }),
+          ...(prepared.service === undefined ? {} : { service: prepared.service }),
+        },
+        httpClient,
+      )
+      .pipe(
+        Effect.flatMap(probe),
+        Effect.matchEffect({
+          onSuccess: () => Effect.fail(transportError),
+          onFailure: (mapped) =>
+            Effect.fail(
+              mapped._tag === "ConnectionBlockedError" &&
+                (mapped.reason === "authentication" || mapped.reason === "permission")
+                ? mapped
+                : transportError,
+            ),
+        }),
+      );
+  };
 
   const connect = Effect.fn("ConnectionDriver.connect")(function* (
     entry: ConnectionCatalogEntry,

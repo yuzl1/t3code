@@ -31,6 +31,7 @@ import * as ProcessRunner from "../processRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { isSpeechPlatformSupported } from "../speech/platform.ts";
 import { opensWindowsDrivePaths } from "../workspace/hostDrivePath.ts";
+import * as DirectTransportStatus from "./DirectTransportStatus.ts";
 import { resolveServerEnvironmentLabel } from "./ServerEnvironmentLabel.ts";
 import { detectServerEnvironmentMachineKind } from "./ServerEnvironmentMachine.ts";
 
@@ -196,6 +197,9 @@ export const make = Effect.gen(function* () {
   const hostArchitecture = yield* HostProcess.Architecture;
   const hostLibc = hostPlatform === "linux" ? yield* HostProcess.LinuxLibc : undefined;
   const environmentId = yield* identity.getEnvironmentId;
+  const transportStatusService = yield* Effect.serviceOption(
+    DirectTransportStatus.DirectTransportStatusService,
+  );
   const cwdBaseName = path.basename(serverConfig.cwd).trim();
   // Host label and machine probes spawn OS commands; run them concurrently with startup and join on descriptor reads.
   const hostMetadataFiber = yield* Effect.all(
@@ -342,6 +346,8 @@ export const make = Effect.gen(function* () {
       cloudMintKeyManifests: true,
       telemetryTiers: true,
       wsAckWindow: MAX_SOCKET_ACK_WINDOW,
+      localDiscovery: false,
+      remoteAccessSettings: true,
     },
   };
 
@@ -397,6 +403,11 @@ export const make = Effect.gen(function* () {
   return ServerEnvironment.of({
     getEnvironmentId: Effect.succeed(environmentId),
     getDescriptor: Effect.gen(function* () {
+      const transportStatus = yield* Option.isNone(transportStatusService)
+        ? Effect.succeed(DirectTransportStatus.initialStatus(serverConfig.directPort))
+        : transportStatusService.value.getStatus;
+      const transportIdentity = transportStatus.listening ? transportStatus.identity : undefined;
+      const localDiscovery = transportStatus.advertised && transportIdentity !== undefined;
       const [{ label: machineLabel, machine }, { agentActivityPublishing, alwaysOn }, name] =
         yield* Effect.all([Fiber.join(hostMetadataFiber), runtimeFields, environmentName], {
           concurrency: "unbounded",
@@ -404,13 +415,18 @@ export const make = Effect.gen(function* () {
       return {
         ...baseDescriptor,
         label: name || machineLabel,
+        ...(transportIdentity === undefined ? {} : { transportIdentity }),
         platform: {
           os: platformOs(hostPlatform),
           arch: platformArch(hostArchitecture),
           ...(machine === null ? {} : { machine }),
         },
         ...(alwaysOn === undefined ? {} : { alwaysOn }),
-        capabilities: { ...baseDescriptor.capabilities, agentActivityPublishing },
+        capabilities: {
+          ...baseDescriptor.capabilities,
+          agentActivityPublishing,
+          localDiscovery,
+        },
       };
     }),
   });
