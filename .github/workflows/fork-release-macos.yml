@@ -181,13 +181,13 @@ jobs:
       matrix:
         include:
           - arch: arm64
-            runner: macos-15
+            runner: macos-26-intel
             rust_target: aarch64-apple-darwin
           - arch: x64
             runner: macos-26-intel
             rust_target: x86_64-apple-darwin
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       T3CODE_DESKTOP_UPDATE_REPOSITORY: yuzl1/t3code
       T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR: "true"
