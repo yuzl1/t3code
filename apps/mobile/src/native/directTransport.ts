@@ -42,6 +42,19 @@ interface NativeEvents {
 
 const MAX_PENDING_OUTBOUND_MESSAGES = 128;
 const MAX_PENDING_OUTBOUND_BYTES = 2 * 1024 * 1024;
+const MAX_SOCKET_REPORTS = 4;
+
+const recentSocketReports: string[] = [];
+
+/** How the last few direct sockets began and ended, newest first; the diagnostics panel shows it. */
+export function recentDirectSocketReports(): ReadonlyArray<string> {
+  return recentSocketReports;
+}
+
+function recordSocketReport(report: string): void {
+  recentSocketReports.unshift(report);
+  if (recentSocketReports.length > MAX_SOCKET_REPORTS) recentSocketReports.pop();
+}
 
 function utf8ByteLength(value: string): number {
   let bytes = 0;
@@ -50,6 +63,12 @@ function utf8ByteLength(value: string): number {
     bytes += codePoint <= 0x7f ? 1 : codePoint <= 0x7ff ? 2 : codePoint <= 0xffff ? 3 : 4;
   }
   return bytes;
+}
+
+function describeMessage(message: string | ArrayBuffer): string {
+  if (typeof message !== "string") return `${message.byteLength}B binary`;
+  const head = message.length > 48 ? `${message.slice(0, 48)}…` : message;
+  return `${message.length}B ${head}`;
 }
 
 export interface DirectNativeModule {
@@ -133,6 +152,7 @@ function requestJson(request: DirectTransport.NativeDirectHttpRequest): string {
 class DirectWebSocketConnection implements DirectTransport.NativeDirectWebSocket {
   readonly #native: DirectNativeModule;
   readonly #id: number;
+  readonly #url: string;
   readonly #onClose: (id: number) => void;
   #onOpened: (() => void) | undefined;
   #onMessage: ((data: string | ArrayBuffer) => void) | undefined;
@@ -144,10 +164,16 @@ class DirectWebSocketConnection implements DirectTransport.NativeDirectWebSocket
   #pendingBytes = 0;
   #pendingOutbound: Array<string | ArrayBuffer> = [];
   #pendingOutboundBytes = 0;
+  #startedAt = Date.now();
+  #inbound = 0;
+  #outbound = 0;
+  #trail: string[] = [];
+  #reported = false;
 
-  constructor(native: DirectNativeModule, id: number, onClose: (id: number) => void) {
+  constructor(native: DirectNativeModule, id: number, url: string, onClose: (id: number) => void) {
     this.#native = native;
     this.#id = id;
+    this.#url = url;
     this.#onClose = onClose;
   }
 
@@ -179,6 +205,7 @@ class DirectWebSocketConnection implements DirectTransport.NativeDirectWebSocket
 
   close(): void {
     if (this.#closed) return;
+    this.#mark("close() requested");
     this.#closed = true;
     this.#pendingOutbound.length = 0;
     this.#pendingOutboundBytes = 0;
@@ -186,6 +213,7 @@ class DirectWebSocketConnection implements DirectTransport.NativeDirectWebSocket
     this.#pendingBytes = 0;
     this.#onClose(this.#id);
     this.#native.close(this.#id, 1000, "");
+    this.#finishReport();
   }
 
   setOnOpened(listener: (() => void) | undefined): void {
@@ -211,6 +239,7 @@ class DirectWebSocketConnection implements DirectTransport.NativeDirectWebSocket
   handleOpen(): void {
     if (this.#closed || this.#opened) return;
     this.#opened = true;
+    this.#mark("upgraded");
     this.#onOpened?.();
     try {
       for (const message of this.#pendingOutbound.splice(0)) {
@@ -232,6 +261,10 @@ class DirectWebSocketConnection implements DirectTransport.NativeDirectWebSocket
   handleMessage(text: string | undefined, data: NativeBytes | undefined): void {
     if (this.#closed) return;
     const message = text ?? toArrayBuffer(data);
+    this.#inbound += 1;
+    if (this.#inbound <= 3) {
+      this.#mark(`in #${this.#inbound} ${describeMessage(message)}`);
+    }
     if (!this.#opened || this.#onMessage === undefined) {
       const size = typeof message === "string" ? message.length : message.byteLength;
       if (this.#pendingMessages.length >= 64 || this.#pendingBytes + size > 1_048_576) {
@@ -247,17 +280,36 @@ class DirectWebSocketConnection implements DirectTransport.NativeDirectWebSocket
 
   handleError(message: string): void {
     if (this.#closed) return;
+    this.#mark(`error ${message}`);
     this.#onError?.(message);
   }
 
-  handleClose(): void {
+  handleClose(code: number, reason: string, wasClean: boolean): void {
     if (this.#closed) return;
+    this.#mark(
+      `close code=${code} clean=${String(wasClean)} reason=${reason.length > 0 ? reason : "-"}`,
+    );
     this.#closed = true;
     this.#pendingOutbound.length = 0;
     this.#pendingOutboundBytes = 0;
     this.#pendingMessages.length = 0;
     this.#pendingBytes = 0;
+    this.#finishReport();
     this.#onClosed?.();
+  }
+
+  #mark(entry: string): void {
+    if (this.#trail.length >= 16) return;
+    this.#trail.push(`+${Date.now() - this.#startedAt}ms ${entry}`);
+  }
+
+  #finishReport(): void {
+    if (this.#reported) return;
+    this.#reported = true;
+    const url = this.#url.split("?")[0] ?? this.#url;
+    recordSocketReport(
+      `${url} | ${this.#trail.join(" > ")} | ${this.#inbound} in, ${this.#outbound} out`,
+    );
   }
 
   #sendNow(data: string | ArrayBuffer): void {
@@ -266,6 +318,7 @@ class DirectWebSocketConnection implements DirectTransport.NativeDirectWebSocket
         ? this.#native.sendText(this.#id, data)
         : this.#native.sendBinary(this.#id, new Uint8Array(data));
     if (!accepted) throw new Error("WebSocket is not open or its send buffer is full.");
+    this.#outbound += 1;
   }
 }
 
@@ -282,7 +335,9 @@ export class DirectSockets {
         this.#open.get(event.id)?.handleMessage(event.text, event.data),
       ),
       native.addListener("error", (event) => this.#open.get(event.id)?.handleError(event.message)),
-      native.addListener("close", (event) => this.#open.get(event.id)?.handleClose()),
+      native.addListener("close", (event) =>
+        this.#open.get(event.id)?.handleClose(event.code, event.reason, event.wasClean),
+      ),
     ];
   }
 
@@ -292,7 +347,7 @@ export class DirectSockets {
     target: DirectTransport.DirectTransportTarget,
   ): DirectTransport.NativeDirectWebSocket {
     const id = this.#native.connectDirect(url, JSON.stringify(headers), directTargetJson(target));
-    const connection = new DirectWebSocketConnection(this.#native, id, (closedId) =>
+    const connection = new DirectWebSocketConnection(this.#native, id, url, (closedId) =>
       this.#open.delete(closedId),
     );
     this.#open.set(id, connection);

@@ -978,12 +978,23 @@ private func t3MaskedFrame(opcode: UInt8, payload: Data) -> Data {
   return frame
 }
 
+private func t3CloseCode(_ payload: Data) -> UInt16? {
+  guard payload.count >= 2 else { return nil }
+  let start = payload.startIndex
+  return UInt16(payload[start]) << 8 | UInt16(payload[start + 1])
+}
+
+private func t3CloseReason(_ payload: Data) -> String {
+  guard payload.count > 2 else { return "" }
+  return String(data: Data(payload.dropFirst(2)), encoding: .utf8) ?? ""
+}
+
 private enum T3WebSocketFrame {
   case text(String)
   case data(Data)
   case ping(Data)
   case pong(Data)
-  case close
+  case close(code: UInt16?, reason: String)
 }
 
 private final class T3WebSocketFrameParser {
@@ -1038,7 +1049,8 @@ private final class T3WebSocketFrameParser {
 
     switch opcode {
     case 0x8:
-      return fin && payload.count <= 125 ? .close : nil
+      guard fin && payload.count <= 125 else { return nil }
+      return .close(code: t3CloseCode(payload), reason: t3CloseReason(payload))
     case 0x9:
       return fin && payload.count <= 125 ? .ping(payload) : nil
     case 0xa:
@@ -1132,6 +1144,17 @@ final class T3DirectWebSocket: @unchecked Sendable {
   private var opened = false
   private var closeSent = false
   private var readTask: Task<Void, Never>?
+  private var closeDescription = ""
+  private var peerCloseCode: UInt16?
+  private var framesIn = 0
+  private var framesOut = 0
+  private var openedAt: Date?
+
+  /// Why the socket ended, with frame and lifetime counts; the JS close event reports it.
+  var closeDetail: String { lock.withLock { closeDescription } }
+
+  /// The code the server sent in its close frame, if it sent one.
+  var peerClose: Int? { lock.withLock { peerCloseCode.map(Int.init) } }
 
   init(url: String, headers: [String: String], route: T3DirectRoute) throws {
     guard let parsed = URL(string: url),
@@ -1179,6 +1202,7 @@ final class T3DirectWebSocket: @unchecked Sendable {
     queue.asyncAfter(deadline: .now() + 1) {
       shouldClose.cancel()
     }
+    recordClose("client requested close")
     if let onClosed {
       onClosed()
     }
@@ -1268,6 +1292,7 @@ final class T3DirectWebSocket: @unchecked Sendable {
     let shouldOpen = lock.withLock { () -> Bool in
       guard !closed else { return false }
       opened = true
+      openedAt = Date()
       return true
     }
     guard shouldOpen else { throw T3DirectTransportError.connectionClosed }
@@ -1295,6 +1320,7 @@ final class T3DirectWebSocket: @unchecked Sendable {
       }
     }
     if !lock.withLock({ closed }) {
+      recordClose("server ended the stream without a close frame")
       finish(error: nil)
     }
   }
@@ -1304,6 +1330,7 @@ final class T3DirectWebSocket: @unchecked Sendable {
     connection: T3NWConnection
   ) async throws {
     for frame in frames {
+      lock.withLock { framesIn += 1 }
       switch frame {
       case .text(let text):
         onText?(text)
@@ -1313,7 +1340,10 @@ final class T3DirectWebSocket: @unchecked Sendable {
         try await sendRaw(t3MaskedFrame(opcode: 0xa, payload: payload), on: connection)
       case .pong:
         break
-      case .close:
+      case .close(let code, let reason):
+        lock.withLock { peerCloseCode = code }
+        let detail = code.map { "server sent close frame code=\($0)" } ?? "server sent a close frame"
+        recordClose(reason.isEmpty ? detail : "\(detail) reason=\(reason)")
         sendCloseBestEffort(on: connection)
         finish(error: nil)
         return
@@ -1335,6 +1365,7 @@ final class T3DirectWebSocket: @unchecked Sendable {
           if let error {
             continuation.resume(throwing: error)
           } else {
+            self.lock.withLock { self.framesOut += 1 }
             continuation.resume()
           }
         })
@@ -1363,7 +1394,16 @@ final class T3DirectWebSocket: @unchecked Sendable {
     finish(error: message)
   }
 
+  private func recordClose(_ reason: String) {
+    lock.withLock {
+      guard closeDescription.isEmpty else { return }
+      let lifetime = openedAt.map { "\(Int(Date().timeIntervalSince($0) * 1000))ms" } ?? "never upgraded"
+      closeDescription = "\(reason) | \(framesIn) in, \(framesOut) out | \(lifetime)"
+    }
+  }
+
   private func finish(error: String?) {
+    recordClose(error.map { "transport error: \($0)" } ?? "closed without an error")
     let state = lock.withLock { () -> (T3NWConnection?, Bool) in
       guard !closed else { return (nil, false) }
       closed = true

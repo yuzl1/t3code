@@ -20,6 +20,7 @@ import { Button } from "../../components/ui/Button";
 import { environmentCatalog } from "../../connection/catalog";
 import { cn } from "../../lib/cn";
 import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
+import { recentDirectSocketReports } from "../../native/directTransport";
 
 const HOP_MARK = { ok: "✓", failed: "✕", unchecked: "–" } as const;
 
@@ -58,6 +59,12 @@ export function ConnectionDiagnosisDetails(props: {
   const gt = useGT();
   const { diagnosis } = props;
   const { moreInfoUrl } = diagnosis;
+  // The direct transport's own close reason; the generic diagnosis only sees "disconnected".
+  const socketReport = recentDirectSocketReports()[0];
+  const withSocket: ConnectionDiagnosis =
+    socketReport === undefined
+      ? diagnosis
+      : { ...diagnosis, facts: [...diagnosis.facts, ["Direct socket", socketReport]] };
   return (
     <View className="gap-3">
       <View className="gap-0.5">
@@ -88,13 +95,13 @@ export function ConnectionDiagnosisDetails(props: {
         ))}
       </View>
       <Text selectable className="font-mono text-xs text-foreground-muted">
-        {diagnosis.facts.map(([label, value]) => `${label}: ${value}`).join("\n")}
+        {withSocket.facts.map(([label, value]) => `${label}: ${value}`).join("\n")}
       </Text>
       <Button
         label={gt`Copy diagnostics`}
         icon="doc.on.doc"
         onPress={() => {
-          copyTextWithHaptic(connectionDiagnosisText(props.hostLabel, diagnosis), {
+          copyTextWithHaptic(connectionDiagnosisText(props.hostLabel, withSocket), {
             target: "connection-diagnostics",
           });
         }}

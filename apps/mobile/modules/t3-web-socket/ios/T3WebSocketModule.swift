@@ -115,7 +115,7 @@ public final class T3WebSocketModule: Module {
       if let directSocket = connection.directSocket {
         self.withLock { connection.requestedCloseCode = code }
         directSocket.close()
-        self.finishDirect(connection, code: code, reason: reason, clean: true)
+        self.finishDirect(connection, code: code, reason: directSocket.closeDetail, clean: true)
         return
       }
       // URLSession can only send the codes it names; anything else goes out as a normal closure.
@@ -267,11 +267,13 @@ public final class T3WebSocketModule: Module {
     let (requested, failure) = withLock {
       (connection.requestedCloseCode, connection.failure)
     }
+    let detail = connection.directSocket?.closeDetail ?? ""
+    let peerClose = connection.directSocket?.peerClose
     finishDirect(
       connection,
-      code: requested ?? (failure == nil ? 1005 : 1006),
-      reason: "",
-      clean: requested != nil
+      code: requested ?? peerClose ?? (failure == nil ? 1005 : 1006),
+      reason: detail,
+      clean: requested != nil || peerClose != nil
     )
   }
 
