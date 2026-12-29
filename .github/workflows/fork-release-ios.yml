@@ -86,7 +86,7 @@ jobs:
             echo "::error::No Xcode workspace generated under apps/mobile/ios"
             exit 1
           fi
-          scheme="$(xcodebuild -list -workspace "$workspace" | awk '/Schemes:/{flag=1;next} flag && NF{print $1; exit}')"
+          scheme="$(basename "$workspace" .xcworkspace)"
           echo "Workspace: $workspace, scheme: $scheme"
           xcodebuild \
             -workspace "$workspace" \
@@ -107,6 +107,7 @@ jobs:
           app="$(find "$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos" -maxdepth 1 -name '*.app' | head -1)"
           if [[ -z "$app" ]]; then
             echo "::error::No built .app in Release-iphoneos"
+            find "$RUNNER_TEMP/DerivedData/Build/Products" -maxdepth 3 -print || true
             exit 1
           fi
           version="$(plutil -extract CFBundleShortVersionString raw "$app/Info.plist")"
