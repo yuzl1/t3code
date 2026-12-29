@@ -1,7 +1,7 @@
-internal import CryptoKit
-internal import Foundation
-internal import Network
-internal import Security
+import CryptoKit
+import Foundation
+import Network
+import Security
 
 struct T3DirectRoute: Equatable, Sendable {
   let hostKeyFingerprint: String

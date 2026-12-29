@@ -30,7 +30,7 @@ jobs:
     name: Build iOS IPA
     if: github.repository != 'pingdotgg/t3code'
     runs-on: macos-26-intel
-    timeout-minutes: 90
+    timeout-minutes: 180
     env:
       APP_VARIANT: production
       T3CODE_IOS_PERSONAL_TEAM: "1"
