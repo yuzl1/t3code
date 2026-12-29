@@ -10,7 +10,24 @@ permissions:
 jobs:
   inspect:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
+      - name: Checkout workflow scripts
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /.github/actions/setup-ci-deps/
+            /.github/scripts/
+            /package.json
+            /pnpm-workspace.yaml
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Node.js
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install: "false"
+
       - name: Download desktop artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -30,13 +47,20 @@ jobs:
           repository: yuzl1/t3code
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Inspect layout
+      - name: Inspect before merge
         run: |
           set -euo pipefail
           pwd
-          find release-assets -maxdepth 3 | sort
+          which node
+          node --version
           ls -la release-assets
-          find "$RUNNER_TEMP/merge-manifests" -maxdepth 2 | sort
 
-      - name: Run merge with tracing
-        run: node --trace-uncaught "$RUNNER_TEMP/merge-manifests/merge-manifests.mjs" release-assets; echo "exit=$?"
+      - name: Merge desktop updater manifests
+        run: node "$RUNNER_TEMP/merge-manifests/merge-manifests.mjs" release-assets
+
+      - name: Inspect after merge
+        run: |
+          set -euo pipefail
+          echo "merge step status: $?"
+          ls -la release-assets
+          ls -la "$RUNNER_TEMP/merge-manifests"
