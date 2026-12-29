@@ -248,6 +248,61 @@ jobs:
             --manifest-path native/resource-monitor/Cargo.toml \
             --target "${{ matrix.rust_target }}"
 
+      # A self-signed identity is invisible to `security find-identity -v` until it is trusted for
+      # code signing, and electron-builder skips signing (and its `sign` hook) when it finds none.
+      - name: Trust the personal signing certificate
+        shell: bash
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$CSC_LINK" || -n "$APPLE_API_KEY" ]]; then
+            exit 0
+          fi
+          if [[ "$CSC_LINK" == http* ]]; then
+            echo "::error::CSC_LINK must be the base64 P12 for personal signing, not a URL."
+            exit 1
+          fi
+          if [[ -z "$CSC_KEY_PASSWORD" ]]; then
+            echo "::error::Personal signing requires CSC_KEY_PASSWORD."
+            exit 1
+          fi
+
+          work="$RUNNER_TEMP/personal-signing"
+          mkdir -p "$work/certs"
+          p12="$work/identity.p12"
+          (umask 077 && printf '%s' "$CSC_LINK" | base64 -D > "$p12")
+
+          # Import once into a throwaway keychain so the certificate PEMs are unambiguous.
+          audit="$work/audit.keychain-db"
+          security create-keychain -p personal-signing "$audit"
+          security set-keychain-settings -lut 21600 "$audit"
+          security unlock-keychain -p personal-signing "$audit"
+          security import "$p12" -k "$audit" -P "$CSC_KEY_PASSWORD" -T /usr/bin/codesign >/dev/null
+          security find-certificate -a -p "$audit" | awk -v dir="$work/certs" '
+            /-----BEGIN CERTIFICATE-----/ { n += 1; file = sprintf("%s/cert-%02d.pem", dir, n) }
+            n > 0 { print > file }
+          '
+          security delete-keychain "$audit"
+          shopt -s nullglob
+          certs=("$work"/certs/*.pem)
+          if (( ${#certs[@]} == 0 )); then
+            echo "::error::No certificate found in CSC_LINK."
+            exit 1
+          fi
+          for cert in "${certs[@]}"; do
+            # A Developer ID chain already verifies; only a self-made certificate needs trust.
+            if security verify-cert -c "$cert" -p codeSign >/dev/null 2>&1; then
+              continue
+            fi
+            sudo security add-trusted-cert -d -r trustRoot -p codeSign -p basic \
+              -k /Library/Keychains/System.keychain "$cert"
+          done
+          rm -rf "$work"
+          security find-identity -v -p codesigning
+
       - name: Build desktop artifact
         shell: bash
         env:
@@ -308,12 +363,34 @@ jobs:
             echo "::warning::macOS signing secrets are not configured. This build is unsigned and must be approved manually on first launch; automatic updates require a Developer ID-signed and notarized app, or the same personal certificate as the running app."
           fi
 
-          vp run dist:desktop:artifact "${args[@]}"
+          build_log="$RUNNER_TEMP/desktop-artifact.log"
+          for attempt in 1 2; do
+            if vp run dist:desktop:artifact "${args[@]}" 2>&1 | tee "$build_log"; then
+              break
+            fi
+            # dmgbuild intermittently cannot eject its temp volume; a rerun rebuilds cleanly.
+            if (( attempt == 2 )) || ! grep -q "Unable to detach device cleanly" "$build_log"; then
+              exit 1
+            fi
+            echo "::warning::dmgbuild could not detach its temp volume; retrying once."
+            shopt -s nullglob
+            for volume in /Volumes/T3\ Code*; do
+              hdiutil detach "$volume" -force >/dev/null 2>&1 || true
+            done
+          done
 
           if [[ " ${args[*]} " == *" --personal-sign "* ]]; then
-            app_path="$(find release -maxdepth 2 -type d -name '*.app' | head -1)"
+            extract_dir="$(mktemp -d "$RUNNER_TEMP/t3code-verify.XXXXXX")"
+            shopt -s nullglob
+            zips=(release/*.zip)
+            if (( ${#zips[@]} != 1 )); then
+              echo "::error::Expected one ZIP to verify, found ${#zips[@]}."
+              exit 1
+            fi
+            ditto -x -k "${zips[0]}" "$extract_dir"
+            app_path="$(find "$extract_dir" -maxdepth 2 -name '*.app' -print -quit)"
             if [[ -z "$app_path" ]]; then
-              echo "::error::No packaged .app to verify."
+              echo "::error::No .app inside ${zips[0]}."
               exit 1
             fi
             codesign --verify --deep --strict "$app_path"
@@ -323,6 +400,12 @@ jobs:
               echo "::error::The app is not signed by the personal certificate."
               exit 1
             fi
+            bundle_version="$(plutil -extract CFBundleShortVersionString raw "$app_path/Contents/Info.plist")"
+            if [[ "$bundle_version" != "${{ needs.resolve.outputs.version }}" ]]; then
+              echo "::error::CFBundleShortVersionString is ${bundle_version}, expected ${{ needs.resolve.outputs.version }}."
+              exit 1
+            fi
+            rm -rf "$extract_dir"
           fi
 
       - name: Collect and verify release assets
@@ -463,13 +546,18 @@ jobs:
           MACOS_PROVISIONING_PROFILE: ${{ secrets.MACOS_PROVISIONING_PROFILE }}
         run: |
           set -euo pipefail
-          signed=false
+          notarized=false
+          personal=false
           if [[ -n "$CSC_LINK" && -n "$CSC_KEY_PASSWORD" && -n "$APPLE_API_KEY" && -n "$APPLE_API_KEY_ID" && -n "$APPLE_API_ISSUER" && -n "$APPLE_TEAM_ID" && -n "$MACOS_PROVISIONING_PROFILE" ]]; then
-            signed=true
+            notarized=true
+          elif [[ -n "$CSC_LINK" && -n "$CSC_KEY_PASSWORD" ]]; then
+            personal=true
           fi
           {
-            if [[ "$signed" != "true" ]]; then
-              printf '%s\n\n' '> **Unsigned fork build.** macOS Gatekeeper requires manual approval on first launch. Automatic updates require a Developer ID-signed and notarized build.'
+            if [[ "$notarized" != "true" && "$personal" != "true" ]]; then
+              printf '%s\n\n' '> **Unsigned fork build.** macOS Gatekeeper requires manual approval on first launch. Automatic updates are not available.'
+            elif [[ "$notarized" != "true" ]]; then
+              printf '%s\n\n' '> **Signed with a personal certificate, not notarized.** Gatekeeper may prompt on first launch. In-place automatic updates work between builds signed with this same certificate.'
             fi
             printf 'Fork build synced from `pingdotgg/t3code`.\n\n'
             printf -- '- Version: `%s`\n' "$VERSION"

@@ -3017,6 +3017,12 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     appId: DESKTOP_APP_ID,
     productName: resolveDesktopProductName(version),
     artifactName: "T3-Code-${version}-${arch}.${ext}",
+    // electron-builder's package.json normalization runs semver.clean, which drops +build
+    // metadata. Re-applying it keeps the fork marker in artifact names, the update manifest and
+    // Info.plist; CFBundleVersion stays numeric because it cannot carry build metadata.
+    ...(version.includes("+")
+      ? { extraMetadata: { version }, buildVersion: version.split("+")[0] }
+      : {}),
     electronLanguages: [...DESKTOP_ELECTRON_LANGUAGES],
     // runAsNode stays on: the app starts its server, helpers and the `t3` shim by running this
     // binary as Node, and that mode still accepts inspector flags.

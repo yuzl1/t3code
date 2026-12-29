@@ -452,6 +452,35 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     }),
   );
 
+  // electron-builder normalizes package.json with semver.clean, which drops +build metadata.
+  it.effect("keeps fork build metadata in the packaged version but not in CFBundleVersion", () =>
+    Effect.gen(function* () {
+      const versioned = yield* createBuildConfig(
+        "mac",
+        "dmg",
+        "0.1.20+yuzl",
+        false,
+        false,
+        undefined,
+        undefined,
+      );
+      assert.deepEqual(versioned.extraMetadata, { version: "0.1.20+yuzl" });
+      assert.equal(versioned.buildVersion, "0.1.20");
+
+      const plain = yield* createBuildConfig(
+        "mac",
+        "dmg",
+        "0.1.20",
+        false,
+        false,
+        undefined,
+        undefined,
+      );
+      assert.isUndefined(plain.extraMetadata);
+      assert.isUndefined(plain.buildVersion);
+    }),
+  );
+
   it.effect("names updatable AppImages without a version and apart per channel", () =>
     Effect.gen(function* () {
       const appImageName = (version: string) =>

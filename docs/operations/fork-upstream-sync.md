@@ -63,8 +63,8 @@ upstream `pingdotgg/t3code` release archives.
 
 ## macOS signing and auto-update
 
-macOS automatic updates require a Developer ID-signed and notarized app. The release workflow
-supports signing and notarization once these repository secrets and variables are configured:
+The release workflow signs and notarizes with a Developer ID when the Apple API secrets are
+configured, and otherwise signs with the personal certificate in `CSC_LINK`:
 
 | Name                         | Kind                | Purpose                                               |
 | ---------------------------- | ------------------- | ----------------------------------------------------- |
@@ -83,6 +83,12 @@ provisioning profile, passes `--signed` to the build script and notarizes throug
 (`--personal-sign`) and skips notarization: Squirrel.Mac installs an update whose signature
 satisfies the running app's designated requirement, which a stable self-signed certificate does.
 When none are present it still builds an unsigned app for local use.
+
+electron-builder looks identities up with `security find-identity -v`, which hides an untrusted
+self-signed certificate, and it then skips signing without running the `sign` hook. The personal
+path therefore imports the certificate from `CSC_LINK` and adds trust for the code-signing policy
+on the ephemeral runner before packaging, so the certificate only has to be self-signed, not
+already trusted there.
 
 Without signing credentials:
 
@@ -116,7 +122,7 @@ After building a DMG locally, re-sign the app and rebuild the DMG, ZIP, `latest-
 `SHA256SUMS` with:
 
 ```sh
-./scripts/sign-local-macos-artifact.sh /tmp/t3code-release/T3-Code-0.1.19-arm64.dmg \
+./scripts/sign-local-macos-artifact.sh /tmp/t3code-release/T3-Code-0.1.19+yuzl-arm64.dmg \
   /tmp/t3code-release-local-signed
 ```
 
