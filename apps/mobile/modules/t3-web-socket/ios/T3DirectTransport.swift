@@ -479,14 +479,16 @@ private final class T3OpenGate: @unchecked Sendable {
   }
 
   func resolve(_ result: Result<T3NWConnection, Error>) {
-    let continuation = lock.withLock { () -> CheckedContinuation<T3NWConnection, Error>? in
-      guard let continuation else {
-        if pending == nil { pending = result }
-        return nil
-      }
+    lock.lock()
+    let continuation: CheckedContinuation<T3NWConnection, Error>?
+    if let waiting = self.continuation {
       self.continuation = nil
-      return continuation
+      continuation = waiting
+    } else {
+      if pending == nil { pending = result }
+      continuation = nil
     }
+    lock.unlock()
     continuation?.resume(with: result)
   }
 }
