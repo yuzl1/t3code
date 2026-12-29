@@ -25,6 +25,7 @@ function fakeBridge(offer: string | null | Error) {
     message: null,
     errorContext: null,
     canRetry: false,
+    updateProxy: null,
   };
   return {
     saved,

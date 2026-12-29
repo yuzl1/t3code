@@ -991,6 +991,28 @@ describe("DesktopUpdates", () => {
     ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
   });
 
+  it.effect("saves the update proxy and applies it to the updater", () => {
+    const harness = makeHarness();
+
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const settings = yield* DesktopAppSettings.DesktopAppSettings;
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        yield* updates.configure;
+
+        const state = yield* updates.setProxy("http://127.0.0.1:7890");
+        assert.equal(state.updateProxy, "http://127.0.0.1:7890");
+        assert.equal((yield* settings.get).updateProxy, "http://127.0.0.1:7890");
+        assert.deepEqual(harness.proxyCalls(), [null, "http://127.0.0.1:7890"]);
+
+        const reset = yield* updates.setProxy(null);
+        assert.isNull(reset.updateProxy);
+        assert.isNull((yield* settings.get).updateProxy);
+        assert.deepEqual(harness.proxyCalls(), [null, "http://127.0.0.1:7890", null]);
+      }),
+    ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+  });
+
   it.effect("offers older releases only to checks that leave the running build's track", () => {
     const harness = makeHarness({ beforeSetUpdateChannel: Effect.void });
 

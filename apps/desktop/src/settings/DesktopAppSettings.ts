@@ -44,6 +44,7 @@ export interface DesktopSettings {
   readonly tailscaleServePort: number;
   readonly updateChannel: DesktopUpdateChannel;
   readonly updateChannelConfiguredByUser: boolean;
+  readonly updateProxy: string | null;
   readonly wslBackendEnabled: boolean;
   readonly wslDistro: string | null;
   // Requires restart because the pool chooses its primary spec at layer initialization.
@@ -86,6 +87,7 @@ export const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
   tailscaleServePort: DEFAULT_TAILSCALE_SERVE_PORT,
   updateChannel: "latest",
   updateChannelConfiguredByUser: false,
+  updateProxy: null,
   wslBackendEnabled: false,
   wslDistro: null,
   wslOnly: false,
@@ -114,6 +116,7 @@ const DesktopSettingsDocument = Schema.Struct({
   tailscaleServePort: optionalReadableKey(Schema.Number),
   updateChannel: optionalReadableKey(DesktopUpdateChannelSchema),
   updateChannelConfiguredByUser: optionalReadableKey(Schema.Boolean),
+  updateProxy: optionalReadableKey(Schema.NullOr(Schema.String)),
   wslBackendEnabled: optionalReadableKey(Schema.Boolean),
   wslMode: optionalReadableKey(Schema.Literals(["local", "wsl"])),
   wslDistro: optionalReadableKey(Schema.NullOr(Schema.String)),
@@ -183,6 +186,9 @@ export class DesktopAppSettings extends Context.Service<
     readonly setUpdateChannel: (
       channel: DesktopUpdateChannel,
     ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
+    readonly setUpdateProxy: (
+      proxy: string | null,
+    ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
     readonly setWslBackendEnabled: (
       enabled: boolean,
     ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
@@ -212,6 +218,23 @@ function normalizeTailscaleServePort(value: unknown): number {
   return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 65_535
     ? value
     : DEFAULT_TAILSCALE_SERVE_PORT;
+}
+
+const UPDATE_PROXY_PROTOCOLS = new Set(["http:", "https:", "socks:", "socks4:", "socks5:"]);
+
+/** A bare `host:port` reads as an HTTP proxy; anything unparsable means the system settings. */
+function normalizeUpdateProxy(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (trimmed === "") return null;
+  const candidate = /^[\w.-]+:\d{1,5}$/.test(trimmed) ? `http://${trimmed}` : trimmed;
+  if (/\s/.test(candidate)) return null;
+  try {
+    const url = new URL(candidate);
+    return UPDATE_PROXY_PROTOCOLS.has(url.protocol) && url.hostname !== "" ? candidate : null;
+  } catch {
+    return null;
+  }
 }
 
 function normalizeWslDistro(value: unknown): string | null {
@@ -252,6 +275,7 @@ function normalizeDesktopSettingsDocument(
       ? Option.getOrElse(parsedUpdateChannel, () => defaultSettings.updateChannel)
       : defaultSettings.updateChannel,
     updateChannelConfiguredByUser,
+    updateProxy: normalizeUpdateProxy(parsed.updateProxy),
     wslBackendEnabled,
     wslDistro: normalizeWslDistro(parsed.wslDistro),
     wslOnly: parsed.wslOnly === true,
@@ -294,6 +318,9 @@ function toDesktopSettingsDocument(
   }
   if (settings.updateChannelConfiguredByUser !== defaults.updateChannelConfiguredByUser) {
     document.updateChannelConfiguredByUser = settings.updateChannelConfiguredByUser;
+  }
+  if (settings.updateProxy !== defaults.updateProxy) {
+    document.updateProxy = settings.updateProxy;
   }
   if (settings.wslBackendEnabled !== defaults.wslBackendEnabled) {
     document.wslBackendEnabled = settings.wslBackendEnabled;
@@ -364,6 +391,11 @@ function setUpdateChannel(
         updateChannel: requestedChannel,
         updateChannelConfiguredByUser: true,
       };
+}
+
+function setUpdateProxy(settings: DesktopSettings, proxy: string | null): DesktopSettings {
+  const normalized = normalizeUpdateProxy(proxy);
+  return settings.updateProxy === normalized ? settings : { ...settings, updateProxy: normalized };
 }
 
 function setWslBackendEnabled(settings: DesktopSettings, enabled: boolean): DesktopSettings {
@@ -605,6 +637,11 @@ export const make = Effect.gen(function* () {
 
       return yield* persist((settings) => setUpdateChannel(settings, channel));
     }),
+    setUpdateProxy: Effect.fn("desktop.settings.setUpdateProxy")(function* (proxy) {
+      yield* Effect.annotateCurrentSpan({ proxy });
+
+      return yield* persist((settings) => setUpdateProxy(settings, proxy));
+    }),
     setWslBackendEnabled: Effect.fn("desktop.settings.setWslBackendEnabled")(function* (enabled) {
       yield* Effect.annotateCurrentSpan({ enabled });
 
@@ -707,6 +744,9 @@ export const layerTest = (initialSettings: DesktopSettings = DEFAULT_DESKTOP_SET
         }),
         setUpdateChannel: Effect.fn("DesktopAppSettings.setUpdateChannel")(function (channel) {
           return update((settings) => setUpdateChannel(settings, channel));
+        }),
+        setUpdateProxy: Effect.fn("DesktopAppSettings.setUpdateProxy")(function (proxy) {
+          return update((settings) => setUpdateProxy(settings, proxy));
         }),
         setWslBackendEnabled: Effect.fn("DesktopAppSettings.setWslBackendEnabled")(
           function (enabled) {

@@ -68,6 +68,7 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
   const checkAllowedDowngrade: boolean[] = [];
   let fullChangelog = false;
   const feedUrls: ElectronUpdater.ElectronUpdaterFeedUrl[] = [];
+  const proxyCalls: Array<string | null> = [];
   const listeners = new Map<string, Set<(...args: readonly unknown[]) => void>>();
   const sentStates: DesktopUpdateState[] = [];
   const installSteps: string[] = [];
@@ -108,6 +109,10 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
         fullChangelog = value;
       }),
     setDisableDifferentialDownload: () => options.setDisableDifferentialDownload ?? Effect.void,
+    setProxy: (proxyRules) =>
+      Effect.sync(() => {
+        proxyCalls.push(proxyRules);
+      }),
     checkForUpdates: () =>
       Effect.sync(() => {
         checkCount += 1;
@@ -260,6 +265,12 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
                     }),
                   ),
                 ),
+          setUpdateProxy: (proxy) =>
+            Effect.sync(() => {
+              const changed = testSettings.updateProxy !== proxy;
+              testSettings = { ...testSettings, updateProxy: proxy };
+              return { settings: testSettings, changed };
+            }),
           setWslBackendEnabled: () => Effect.die("unexpected WSL backend toggle"),
           setWslDistro: () => Effect.die("unexpected WSL distro change"),
           setCustomFrontend: () => Effect.die("unexpected custom frontend change"),
@@ -401,6 +412,7 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
     previousInstallRecord: () => previousInstallRecord,
     downloadCount: () => downloadCount,
     feedUrls: (): ElectronUpdater.ElectronUpdaterFeedUrl[] => feedUrls,
+    proxyCalls: (): ReadonlyArray<string | null> => proxyCalls,
     fullChangelog: () => fullChangelog,
     /** Whether each feed check could offer an older release, and the flag now. */
     checkAllowedDowngrade,

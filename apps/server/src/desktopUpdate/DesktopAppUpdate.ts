@@ -22,7 +22,7 @@ const DESKTOP_UPDATE_TIMEOUT = Duration.minutes(20);
 const DESKTOP_INSTALL_TIMEOUT = Duration.minutes(2);
 
 function desktopUpdateProgressStage(
-  state: DesktopUpdateState,
+  state: Pick<DesktopUpdateState, "status">,
 ): ServerSelfUpdateProgressStage | null {
   switch (state.status) {
     case "checking":

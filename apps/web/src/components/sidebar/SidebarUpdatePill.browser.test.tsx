@@ -86,6 +86,7 @@ function nightlyUpdate(releaseNotes: DesktopUpdateState["releaseNotes"]): Deskto
     message: null,
     errorContext: null,
     canRetry: false,
+    updateProxy: null,
   };
 }
 

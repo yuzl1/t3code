@@ -188,6 +188,8 @@ export class ElectronUpdater extends Context.Service<
     readonly setAllowDowngrade: (value: boolean) => Effect.Effect<void>;
     readonly setFullChangelog: (value: boolean) => Effect.Effect<void>;
     readonly setDisableDifferentialDownload: (value: boolean) => Effect.Effect<void>;
+    /** Null returns the updater's own session to the system network settings. */
+    readonly setProxy: (proxyRules: string | null) => Effect.Effect<void>;
     readonly checkForUpdates: (
       manualInstall: boolean,
     ) => Effect.Effect<void, ElectronUpdaterCheckForUpdatesError>;
@@ -321,6 +323,15 @@ export const make = ElectronUpdater.of({
       });
     },
   ),
+  // electron-updater downloads through its own Electron session, so the app-wide proxy alone
+  // would not reach it. A rejected change just leaves downloads on the previous route.
+  setProxy: Effect.fn("ElectronUpdater.setProxy")(function (proxyRules) {
+    return Effect.sync(() => {
+      void autoUpdater.netSession
+        .setProxy(proxyRules === null ? { mode: "system" } : { proxyRules })
+        .catch(() => {});
+    });
+  }),
   checkForUpdates: Effect.fn("ElectronUpdater.checkForUpdates")(function (manualInstall) {
     const channel = autoUpdater.channel;
     return Effect.tryPromise({

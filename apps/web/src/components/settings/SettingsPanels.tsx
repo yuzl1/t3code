@@ -182,6 +182,52 @@ const QUIT_CONFIRMATION_MODE_LABELS: Record<QuitConfirmationMode, string> = {
 };
 
 const DEFAULT_DRIVER_KIND = ProviderDriverKind.make("codex");
+
+function UpdateProxySettingsRow() {
+  const setting = useSearchableSetting();
+  const gt = useGT();
+  const updateState = useDesktopUpdateState();
+  const bridge = typeof window === "undefined" ? undefined : window.desktopBridge;
+  const saved = updateState?.updateProxy ?? "";
+  const save = (raw: string) => {
+    if (typeof bridge?.setUpdateProxy !== "function") return;
+    const next = raw.trim();
+    if (next === saved) return;
+    void bridge.setUpdateProxy(next === "" ? null : next).catch(() => {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: gt`Could not save the update proxy`,
+          description: gt`Enter a proxy URL such as http://127.0.0.1:7890.`,
+        }),
+      );
+    });
+  };
+  // An older desktop shell has no proxy setting; updates then follow the system network settings.
+  if (typeof bridge?.setUpdateProxy !== "function") return null;
+  return (
+    <SettingsRow
+      {...setting("update-proxy")}
+      description={gt`App update downloads go through this proxy, for example http://127.0.0.1:7890. Leave it empty to use the system network settings.`}
+      control={
+        <Input
+          dir="ltr"
+          key={saved}
+          aria-label={gt`Update proxy`}
+          autoCapitalize="none"
+          spellCheck={false}
+          placeholder={gt`No proxy`}
+          defaultValue={saved}
+          onBlur={(event) => save(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") event.currentTarget.blur();
+          }}
+        />
+      }
+    />
+  );
+}
+
 function AboutVersionSection() {
   const setting = useSearchableSetting();
   const gt = useGT();
@@ -459,6 +505,7 @@ function AboutVersionSection() {
           }
         />
       ) : null}
+      {hasDesktopBridge ? <UpdateProxySettingsRow /> : null}
       {hasDesktopBridge ? <CliCommandSettingsRow /> : null}
       {switchChannel === null ? null : (
         <UpdateTrackSwitchDialog channel={switchChannel} onClose={() => setSwitchChannel(null)} />
