@@ -1208,6 +1208,13 @@ const SETTINGS_ROWS = [
     releaseChannelOnly: true,
   },
   {
+    id: "update-proxy",
+    title: msg("Update proxy"),
+    to: "/settings/about",
+    searchTerms: [msg("proxy http https socks download speed network mirror")],
+    desktopOnly: true,
+  },
+  {
     id: "cli-command",
     title: msg("t3 command"),
     to: "/settings/about",
@@ -2042,7 +2049,14 @@ const SETTINGS_SUBSECTIONS = {
   },
   about: {
     title: msg("App"),
-    rows: ["app-version", "update-track", "cli-command", "mobile-app", "welcome-page"],
+    rows: [
+      "app-version",
+      "update-track",
+      "update-proxy",
+      "cli-command",
+      "mobile-app",
+      "welcome-page",
+    ],
   },
 } satisfies Record<string, { title: string | Msg; rows: SettingsSearchItemId[] }>;
 

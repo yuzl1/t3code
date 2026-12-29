@@ -34,6 +34,16 @@ export const setUpdateChannel = DesktopIpc.makeIpcMethod({
   }),
 });
 
+export const setUpdateProxy = DesktopIpc.makeIpcMethod({
+  channel: IpcChannels.UPDATE_SET_PROXY_CHANNEL,
+  payload: Schema.NullOr(Schema.String),
+  result: DesktopUpdateStateSchema,
+  handler: Effect.fn("desktop.ipc.updates.setProxy")(function* (proxy) {
+    const updates = yield* DesktopUpdates.DesktopUpdates;
+    return yield* updates.setProxy(proxy);
+  }),
+});
+
 export const downloadUpdate = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.UPDATE_DOWNLOAD_CHANNEL,
   payload: Schema.Void,

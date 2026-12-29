@@ -1,5 +1,6 @@
 import type { DesktopBridge, DesktopUpdateState } from "@t3tools/contracts/ipc";
 import { expect, it } from "vite-plus/test";
+import { userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { render, stubGlobal } from "../../../test/render";
@@ -21,6 +22,7 @@ const upToDateNightly: DesktopUpdateState = {
   message: null,
   errorContext: null,
   canRetry: false,
+  updateProxy: null,
 };
 
 // This build carries the Stable package version, as a custom frontend does.
@@ -42,4 +44,28 @@ it("reports the running Nightly app, not the custom frontend's Stable build vers
     .toHaveTextContent("Nightly");
   expect.soft(screen.container.textContent).toContain(upToDateNightly.currentVersion);
   expect.soft(screen.container.textContent).not.toContain("still runs Stable");
+});
+
+it("saves the update proxy through the desktop bridge", async () => {
+  const savedProxies: Array<string | null> = [];
+  using _bridge = stubGlobal("desktopBridge", {
+    getAppBranding: () => null,
+    getLocalEnvironmentBootstraps: () => [],
+    getLocalEnvironmentEnabled: () => false,
+    getRelayTelemetryEnabled: () => false,
+    getUpdateState: async () => upToDateNightly,
+    onUpdateState: () => () => {},
+    setUpdateProxy: async (proxy) => {
+      savedProxies.push(proxy);
+      return { ...upToDateNightly, updateProxy: proxy };
+    },
+  } satisfies Partial<DesktopBridge>);
+  const { AboutSettingsPanel } = await import("./SettingsPanels");
+  await using screen = await render(<AboutSettingsPanel />);
+
+  const proxy = screen.getByRole("textbox", { name: "Update proxy" });
+  await userEvent.fill(proxy, "http://127.0.0.1:7890");
+  await userEvent.tab();
+
+  await expect.poll(() => savedProxies).toEqual(["http://127.0.0.1:7890"]);
 });

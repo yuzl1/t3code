@@ -25,6 +25,7 @@ const baseState: DesktopUpdateState = {
   message: null,
   errorContext: null,
   canRetry: false,
+  updateProxy: null,
 };
 
 describe("desktop update button state", () => {

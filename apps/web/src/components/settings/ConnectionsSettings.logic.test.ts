@@ -32,6 +32,7 @@ describe("resolveLocalVersionStatusLabel", () => {
     message: null,
     errorContext: null,
     canRetry: false,
+    updateProxy: null,
     releaseNotes: [],
     omittedReleaseCount: 0,
   };

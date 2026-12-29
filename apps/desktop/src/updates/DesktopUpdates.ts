@@ -210,6 +210,17 @@ export class DesktopUpdateUnexpectedActionError extends Schema.TaggedError<Deskt
   }
 }
 
+export class DesktopUpdateProxyPersistenceError extends Schema.TaggedError<DesktopUpdateProxyPersistenceError>()(
+  "DesktopUpdateProxyPersistenceError",
+  {
+    cause: Schema.Defect(),
+  },
+) {
+  override get message(): string {
+    return "Desktop update proxy could not be saved.";
+  }
+}
+
 export class DesktopUpdateChannelManagedError extends Schema.TaggedError<DesktopUpdateChannelManagedError>()(
   "DesktopUpdateChannelManagedError",
   {
@@ -251,6 +262,10 @@ export class DesktopUpdates extends Context.Service<
       channel: DesktopUpdateChannel,
       options?: { readonly minimumVersion?: string | undefined },
     ) => Effect.Effect<DesktopUpdateState, DesktopUpdateSetChannelError>;
+    /** Null restores the system network settings for updater downloads. */
+    readonly setProxy: (
+      proxy: string | null,
+    ) => Effect.Effect<DesktopUpdateState, DesktopUpdateProxyPersistenceError>;
     /** `allowDowngrade` is for a guarded track switch, which checked that older release. */
     readonly check: (
       reason: string,
@@ -493,6 +508,7 @@ export const make = Effect.gen(function* () {
   const lastCheckFailedRef = yield* Ref.make(false);
   const lastLoggedDownloadMilestoneRef = yield* Ref.make(-1);
   const notAppliedVersionRef = yield* Ref.make(Option.none<string>());
+  const updateProxyRef = yield* Ref.make<string | null>(null);
   let previousInstallTarget: string | undefined;
   const downloadedFileRef = yield* Ref.make(Option.none<string>());
   // The release a track switch's database check cleared. A build crosses to another track only
@@ -1083,9 +1099,10 @@ export const make = Effect.gen(function* () {
     );
 
   const baseUpdateState = (channel: DesktopUpdateChannel, disabledReason: Option.Option<string>) =>
-    Ref.get(notAppliedVersionRef).pipe(
-      Effect.map((notAppliedVersion) => ({
+    Effect.all([Ref.get(notAppliedVersionRef), Ref.get(updateProxyRef)]).pipe(
+      Effect.map(([notAppliedVersion, updateProxy]) => ({
         ...createBaseUpdateState(channel, disabledReason, manualInstall, environment),
+        updateProxy,
         // Callers fall back to the channel's reason only when nothing else turns updates off.
         ...(Option.isSome(disabledReason) &&
         disabledReason.value === Option.getOrUndefined(channelBlockedReason(channel))
@@ -1716,6 +1733,7 @@ export const make = Effect.gen(function* () {
       }
 
       const settings = yield* desktopSettings.get;
+      yield* Ref.set(updateProxyRef, settings.updateProxy);
       const disabledReason = yield* resolveDisabledReason;
       // A blocked nightly channel still lets the user switch back to stable, so it stays updatable.
       yield* Ref.set(
@@ -1743,6 +1761,7 @@ export const make = Effect.gen(function* () {
       }
       yield* Ref.set(updaterConfiguredRef, true);
 
+      yield* electronUpdater.setProxy(settings.updateProxy);
       yield* electronUpdater.setAutoDownload(false);
       yield* electronUpdater.setAutoInstallOnAppQuit(false);
       yield* applyAutoUpdaterChannel(settings.updateChannel);
@@ -1850,6 +1869,15 @@ export const make = Effect.gen(function* () {
         );
         return yield* Ref.get(updateStateRef);
       }).pipe(Effect.ensuring(finishUpdateAction("channel")));
+    }),
+    setProxy: Effect.fn("desktop.updates.setProxy")(function* (proxy) {
+      const saved = yield* desktopSettings
+        .setUpdateProxy(proxy)
+        .pipe(Effect.mapError((cause) => new DesktopUpdateProxyPersistenceError({ cause })));
+      const updateProxy = saved.settings.updateProxy;
+      yield* Ref.set(updateProxyRef, updateProxy);
+      yield* electronUpdater.setProxy(updateProxy);
+      return yield* updateState((state) => ({ ...state, updateProxy }));
     }),
     check: Effect.fn("desktop.updates.check")(function* (
       reason: string,

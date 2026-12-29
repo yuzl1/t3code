@@ -32,6 +32,7 @@ function makeState(overrides: Partial<DesktopUpdateState> = {}): DesktopUpdateSt
     message: null,
     errorContext: null,
     canRetry: false,
+    updateProxy: null,
     omittedReleaseCount: 0,
     ...overrides,
   };
