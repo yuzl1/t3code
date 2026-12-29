@@ -58,15 +58,8 @@ final class HybridT3WebSocket: HybridT3WebSocketSpec, @unchecked Sendable {
         if state.completed {
           let message = state.error?.localizedDescription
           queue.async { self.finish(errorMessage: message) }
-        } else {
-          if state.opened {
-            queue.async {
-              guard !self.isClosed, !self.isOpened else { return }
-              self.isOpened = true
-              self.onOpened?.callAndForget(())
-            }
-          }
-          queue.async { self.startReceiving() }
+        } else if state.opened {
+          didOpen()
         }
       } else {
         queue.async { self.finish(errorMessage: "Preconnected WebSocket expired") }
@@ -78,8 +71,7 @@ final class HybridT3WebSocket: HybridT3WebSocketSpec, @unchecked Sendable {
       request.setValue(value, forHTTPHeaderField: name)
     }
     let freshDelegate = T3WebSocketDelegate()
-    self.task = T3StartupNetwork.session.webSocketTask(with: request)
-    self.task?.maximumMessageSize = 16 * 1024 * 1024
+    self.task = T3StartupNetwork.webSocketTask(with: request)
     self.delegate = freshDelegate
     self.preconnected = nil
     self.directSocket = nil
@@ -87,7 +79,6 @@ final class HybridT3WebSocket: HybridT3WebSocketSpec, @unchecked Sendable {
     freshDelegate.socket = self
     self.task?.delegate = freshDelegate
     self.task?.resume()
-    queue.async { self.startReceiving() }
   }
 
   deinit {
@@ -167,9 +158,8 @@ final class HybridT3WebSocket: HybridT3WebSocketSpec, @unchecked Sendable {
       guard !self.isClosed, !self.isOpened else { return }
       self.isOpened = true
       self.onOpened?.callAndForget(())
-      if self.onMessage != nil {
-        self.flushPendingMessages()
-      }
+      // Not before the upgrade: a receive that fails while connecting would end the socket.
+      self.startReceiving()
     }
   }
 
@@ -202,7 +192,7 @@ final class HybridT3WebSocket: HybridT3WebSocketSpec, @unchecked Sendable {
   private func didReceive(_ message: URLSessionWebSocketTask.Message) {
     queue.async {
       guard !self.isClosed else { return }
-      if !self.isOpened || self.onMessage == nil {
+      if self.onMessage == nil {
         let byteCount: Int
         switch message {
         case .string(let text): byteCount = text.utf8.count
