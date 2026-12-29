@@ -1,0 +1,17 @@
+name: Runner diagnostic
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "ubuntu runner available"
+  macos:
+    runs-on: macos-15
+    steps:
+      - run: echo "macos runner available"
