@@ -1,0 +1,42 @@
+name: Debug artifacts
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download desktop artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: fork-desktop-mac-*
+          merge-multiple: true
+          path: release-assets
+          run-id: 52529354121
+          repository: yuzl1/t3code
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download updater manifest merge
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fork-merge-manifests
+          path: ${{ runner.temp }}/merge-manifests
+          run-id: 52529354121
+          repository: yuzl1/t3code
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Inspect layout
+        run: |
+          set -euo pipefail
+          pwd
+          find release-assets -maxdepth 3 | sort
+          ls -la release-assets
+          find "$RUNNER_TEMP/merge-manifests" -maxdepth 2 | sort
+
+      - name: Run merge with tracing
+        run: node --trace-uncaught "$RUNNER_TEMP/merge-manifests/merge-manifests.mjs" release-assets; echo "exit=$?"
