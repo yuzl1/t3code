@@ -1189,6 +1189,10 @@ final class T3DirectWebSocket: @unchecked Sendable {
     try await sendFrame(t3MaskedFrame(opcode: 0x2, payload: data))
   }
 
+  /// Whether a frame queued now can still reach the server; the module reports a send on a closed
+  /// socket back to JavaScript as rejected.
+  var isWritable: Bool { lock.withLock { !closed } }
+
   func close() {
     let shouldClose = lock.withLock { () -> T3NWConnection? in
       guard !closed else { return nil }

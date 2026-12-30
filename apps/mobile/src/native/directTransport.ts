@@ -75,8 +75,10 @@ export interface DirectNativeModule {
   scanDirectEnvironments(): Promise<ReadonlyArray<NativeScannedDirectEnvironment>>;
   sendDirectHttp(requestJson: string, body: Uint8Array): Promise<NativeDirectHttpResponse>;
   connectDirect(url: string, headersJson: string, targetJson: string): number;
-  sendText(id: number, text: string): boolean;
-  sendBinary(id: number, bytes: Uint8Array): boolean;
+  /** Answers false when the socket refused the frame; a native build older than the verdict
+   * answers nothing, which still means it accepted the frame. */
+  sendText(id: number, text: string): boolean | void;
+  sendBinary(id: number, bytes: Uint8Array): boolean | void;
   close(id: number, code: number, reason: string): void;
   addListener<K extends keyof NativeEvents>(
     event: K,
@@ -317,7 +319,7 @@ class DirectWebSocketConnection implements DirectTransport.NativeDirectWebSocket
       typeof data === "string"
         ? this.#native.sendText(this.#id, data)
         : this.#native.sendBinary(this.#id, new Uint8Array(data));
-    if (!accepted) throw new Error("WebSocket is not open or its send buffer is full.");
+    if (accepted === false) throw new Error("WebSocket is not open or its send buffer is full.");
     this.#outbound += 1;
   }
 }

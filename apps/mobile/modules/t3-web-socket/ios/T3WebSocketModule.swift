@@ -73,9 +73,12 @@ public final class T3WebSocketModule: Module {
       return connection.id
     }
 
-    Function("sendText") { (id: Int, text: String) in
-      guard let connection = self.connection(id) else { return }
+    // The JS shim rejects a send whose native call returns false, so these must answer with a
+    // verdict rather than returning nothing.
+    Function("sendText") { (id: Int, text: String) -> Bool in
+      guard let connection = self.connection(id) else { return false }
       if let directSocket = connection.directSocket {
+        guard directSocket.isWritable else { return false }
         Task { [weak self] in
           do {
             try await directSocket.send(text: text)
@@ -83,18 +86,20 @@ public final class T3WebSocketModule: Module {
             self?.directError(connection, message: error.localizedDescription)
           }
         }
-        return
+        return true
       }
-      guard let task = connection.task else { return }
+      guard let task = connection.task else { return false }
       task.send(.string(text)) { [weak self] error in
         if let error { self?.fail(connection, task: task, error: error) }
       }
+      return true
     }
 
-    Function("sendBinary") { (id: Int, bytes: Uint8Array) in
-      guard let connection = self.connection(id) else { return }
+    Function("sendBinary") { (id: Int, bytes: Uint8Array) -> Bool in
+      guard let connection = self.connection(id) else { return false }
       let data = Data(bytes: bytes.rawPointer, count: bytes.byteLength)
       if let directSocket = connection.directSocket {
+        guard directSocket.isWritable else { return false }
         Task { [weak self] in
           do {
             try await directSocket.send(data: data)
@@ -102,12 +107,13 @@ public final class T3WebSocketModule: Module {
             self?.directError(connection, message: error.localizedDescription)
           }
         }
-        return
+        return true
       }
-      guard let task = connection.task else { return }
+      guard let task = connection.task else { return false }
       task.send(.data(data)) { [weak self] error in
         if let error { self?.fail(connection, task: task, error: error) }
       }
+      return true
     }
 
     Function("close") { (id: Int, code: Int, reason: String) in
