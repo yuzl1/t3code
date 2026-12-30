@@ -34,7 +34,7 @@ jobs:
     env:
       APP_VARIANT: production
       # Build metadata instead of a prerelease keeps the in-app channel Stable.
-      T3CODE_MOBILE_VERSION: 3.0.0+yuzl
+      T3CODE_MOBILE_VERSION: 3.0.1+yuzl
       T3CODE_IOS_PERSONAL_TEAM: "1"
       T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID: com.yuzl1.t3code
       EXPO_NO_GIT_STATUS: "1"
