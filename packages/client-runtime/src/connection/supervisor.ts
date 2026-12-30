@@ -109,6 +109,9 @@ const SILENT_ROUTE_BACKOFF_MAX_MS = 1_800_000;
 // A better route that answered the check but then failed to connect is not
 // tried again for this long.
 const BETTER_ROUTE_COOLDOWN_MS = 300_000;
+// Short enough that a route which recovers is dialed again soon, long enough that
+// the routes which just connected keep their turn.
+const STALLED_ROUTE_COOLDOWN_MS = 60_000;
 const HTTP_ORIGIN_CHECK_COOLDOWN_MS = 5_000;
 // Server config discovery runs sequential 5s timeouts (editors -> file manager), so wait past both.
 const HTTP_ORIGIN_CONFIG_REFRESH_TIMEOUT = "15 seconds";
@@ -505,11 +508,11 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     generation: generation + 1,
     routes: new Map(),
   }));
-  const coolDownRoute = (routeId: string) =>
+  const coolDownRoute = (routeId: string, millis: number = BETTER_ROUTE_COOLDOWN_MS) =>
     Clock.monotonicTimeNanos.pipe(
       Effect.flatMap((now) =>
         Ref.update(routeCooldowns, (current) =>
-          new Map(current).set(routeId, now + BigInt(BETTER_ROUTE_COOLDOWN_MS) * 1_000_000n),
+          new Map(current).set(routeId, now + BigInt(millis) * 1_000_000n),
         ),
       ),
     );
@@ -952,6 +955,10 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
         ...plan.options,
         stalledSshRouteIds,
         silentRouteOffset: Math.max(0, attempt - 1),
+        // What the supervision budget below already reserves for one route, so a route
+        // that stalls yields the rest of the attempt to the routes saved after it.
+        openingTimeout: establishmentTimeout,
+        readyTimeout: synchronizationTimeout,
       },
     );
   });
@@ -1761,6 +1768,11 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           id !== activeRouteId && routes.some((route) => connectionRouteId(route.target) === id),
       ),
     );
+    // A route whose handshake used its whole budget is not tried first again next
+    // time; another route already carried this session.
+    for (const routeId of active.lease.stalledRouteIds ?? []) {
+      if (routeId !== activeRouteId) yield* coolDownRoute(routeId, STALLED_ROUTE_COOLDOWN_MS);
+    }
     const connectedAt = yield* Clock.currentTimeMillis;
     generation = nextGeneration;
     yield* Ref.set(activeLease, Option.some(connectedLease));

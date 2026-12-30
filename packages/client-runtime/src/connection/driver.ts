@@ -4,6 +4,7 @@ import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environm
 import type { DirectTlsTrust, ServerDirectEndpointKind } from "@t3tools/contracts/server";
 import { translatableDetail } from "../errors/translatable.ts";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Exit from "effect/Exit";
@@ -65,6 +66,8 @@ export interface RouteConnection {
 export interface EnvironmentConnectionLease extends RouteConnection {
   /** Saved routes whose host refused this device's credential before another route connected. */
   readonly refusedRouteIds: ReadonlyArray<string>;
+  /** Direct routes whose handshake used its budget before another route connected. */
+  readonly stalledRouteIds?: ReadonlyArray<string>;
 }
 
 export type RouteCheck = "answered" | "silent" | "unchecked";
@@ -106,6 +109,14 @@ export interface ConnectionConnectOptions {
   readonly prioritizedRouteId?: string;
   /** Dials this route alone; the others stay in the entry for a credential it borrows. */
   readonly onlyRouteId?: string;
+  /**
+   * Bounds a direct route's socket and credential handshake. A route that answers the
+   * public check and then never finishes its handshake would otherwise hold the whole
+   * attempt, leaving the routes saved after it untried.
+   */
+  readonly openingTimeout?: Duration.Duration;
+  /** Bounds how long one direct route may wait for its first server config. */
+  readonly readyTimeout?: Duration.Duration;
 }
 
 export class ConnectionDriver extends Context.Service<
@@ -561,7 +572,8 @@ export const make = Effect.gen(function* () {
       "connection.route.count": connectionRoutes(entry).length,
     });
     yield* reportProgress({ stage: "preparing" });
-    return yield* connectOverRoutes(
+    const stalledRouteIds = new Set<string>();
+    const lease = yield* connectOverRoutes(
       entry,
       (route) => checkRoute(entry, route),
       Effect.fnUntraced(function* (route) {
@@ -574,11 +586,40 @@ export const make = Effect.gen(function* () {
           prepared.socketHeaders !== undefined && prepared.httpAuthorization?._tag === "Bearer"
             ? prepared.httpAuthorization.token
             : undefined;
+        // Relay and SSH routes span a tunnel or a host download, so only the stages of a
+        // direct route are bounded by the time one route is given before the next is tried.
+        const kind = connectionRouteKind(route);
+        const direct = kind !== "relay" && kind !== "ssh";
+        const bounded = <A, R>(
+          stage: Effect.Effect<A, ConnectionAttemptError, R>,
+          timeout: Duration.Duration | undefined,
+        ): Effect.Effect<A, ConnectionAttemptError, R> =>
+          timeout === undefined || !direct
+            ? stage
+            : stage.pipe(
+                Effect.timeoutOption(timeout),
+                Effect.flatMap(
+                  Option.match({
+                    onNone: () => {
+                      stalledRouteIds.add(connectionRouteId(route.target));
+                      return Effect.fail(
+                        new ConnectionTransientError({
+                          reason: "timeout",
+                          ...translatableDetail(
+                            msg`${{ host: entry.target.label }} did not respond during connection setup.`,
+                          ),
+                        }),
+                      );
+                    },
+                    onSome: (value) => Effect.succeed(value),
+                  }),
+                ),
+              );
         const session = yield* Effect.gen(function* () {
           yield* reportProgress({ stage: "opening", prepared });
-          const opened = yield* sessions.connect(prepared);
+          const opened = yield* bounded(sessions.connect(prepared), options?.openingTimeout);
           yield* reportProgress({ stage: "synchronizing", prepared, session: opened });
-          yield* opened.ready;
+          yield* bounded(opened.ready, options?.readyTimeout);
           return opened;
         }).pipe(
           Effect.catchIf(
@@ -614,6 +655,7 @@ export const make = Effect.gen(function* () {
       routeOrder,
       options,
     );
+    return stalledRouteIds.size === 0 ? lease : { ...lease, stalledRouteIds: [...stalledRouteIds] };
   });
 
   const preflight = (entry: ConnectionCatalogEntry, route: ConnectionRoute) =>

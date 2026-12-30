@@ -1,6 +1,7 @@
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
+import * as Fiber from "effect/Fiber";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -13,7 +14,12 @@ import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import { BearerConnectionProfile, type ConnectionCatalogEntry } from "./catalog.ts";
 import * as Connectivity from "./connectivity.ts";
 import * as ConnectionDriver from "./driver.ts";
-import { BearerConnectionTarget, RelayConnectionTarget } from "./model.ts";
+import {
+  BearerConnectionTarget,
+  ConnectionTransientError,
+  RelayConnectionTarget,
+  type ConnectionAttemptError,
+} from "./model.ts";
 import { connectionRouteId } from "./routes.ts";
 import * as EnvironmentSupervisor from "./supervisor.ts";
 import * as ConnectionWakeups from "./wakeups.ts";
@@ -127,5 +133,112 @@ it.effect("a resume does not adopt a route withdrawn while its replacement conne
 
     const active = Option.getOrThrow(yield* SubscriptionRef.get(supervisor.prepared));
     expect(connectionRouteId(active.target)).toBe(connectionRouteId(RELAY));
+  }),
+);
+
+const LAN = new BearerConnectionTarget({
+  environmentId,
+  label: "Host",
+  connectionId: "lan:environment-1:https://192.168.1.20",
+});
+const WAN = new BearerConnectionTarget({
+  environmentId,
+  label: "Host",
+  connectionId: "wan:environment-1:https://old.example.test",
+});
+const routeProfile = (target: BearerConnectionTarget, host: string) =>
+  Option.some(
+    new BearerConnectionProfile({
+      connectionId: target.connectionId,
+      environmentId,
+      label: "Host",
+      httpBaseUrl: `https://${host}/`,
+      wsBaseUrl: `wss://${host}/`,
+      authorization: "t3-connect",
+    }),
+  );
+const LAN_THEN_WAN_ENTRY: ConnectionCatalogEntry = {
+  target: LAN,
+  profile: routeProfile(LAN, "192.168.1.20"),
+  alternateRoutes: [{ target: WAN, profile: routeProfile(WAN, "old.example.test") }],
+  enabled: true,
+};
+
+it.effect("a route whose handshake used its budget is not dialed first again", () =>
+  Effect.gen(function* () {
+    const wakeups = yield* Queue.unbounded<ConnectionWakeups.ConnectionWakeup>();
+    const closed = yield* Deferred.make<ConnectionAttemptError>();
+    const options: Array<ConnectionDriver.ConnectionConnectOptions | undefined> = [];
+
+    const dependencies = Layer.mergeAll(
+      Layer.succeed(
+        Connectivity.Connectivity,
+        Connectivity.Connectivity.of({ status: Effect.succeed("online"), changes: Stream.never }),
+      ),
+      Layer.succeed(
+        ConnectionWakeups.ConnectionWakeups,
+        ConnectionWakeups.ConnectionWakeups.of({ changes: Stream.fromQueue(wakeups) }),
+      ),
+      Layer.succeed(
+        ConnectionDriver.ConnectionDriver,
+        ConnectionDriver.ConnectionDriver.of({
+          connect: (_entry, _report, connectOptions) =>
+            Effect.sync(() => {
+              options.push(connectOptions);
+              const dial = options.length;
+              return {
+                prepared: {
+                  environmentId,
+                  label: "Host",
+                  httpBaseUrl: "https://old.example.test",
+                  socketUrl: "wss://old.example.test/ws",
+                  httpAuthorization: null,
+                  target: WAN,
+                },
+                session: {
+                  client: {} as WsRpcProtocolClient,
+                  initialConfig: Effect.never,
+                  subscribeServerConfig: () => Stream.never,
+                  ready: Effect.void,
+                  probe: Effect.never,
+                  inboundFrames: Effect.succeed(0),
+                  awaitingReply: Effect.succeed(false),
+                  closed:
+                    dial === 1
+                      ? Deferred.await(closed).pipe(Effect.flatMap(Effect.fail))
+                      : Effect.never,
+                },
+                refusedRouteIds: [],
+                // The LAN route answered its check, then never finished its handshake.
+                stalledRouteIds: dial === 1 ? [connectionRouteId(LAN)] : [],
+              };
+            }),
+          preflight: () => Effect.succeed("silent"),
+          checkHost: () => Effect.succeed("unchecked"),
+        }),
+      ),
+    );
+
+    const supervisor = yield* EnvironmentSupervisor.make(LAN_THEN_WAN_ENTRY, {
+      initiallyDesired: true,
+    }).pipe(Effect.provide(dependencies));
+    const connected = (generation: number) =>
+      SubscriptionRef.changes(supervisor.state).pipe(
+        Stream.filter((state) => state.phase === "connected" && state.generation === generation),
+        Stream.runHead,
+      );
+
+    yield* connected(1);
+    expect(options[0]?.openingTimeout).toBeDefined();
+
+    const reconnected = yield* connected(2).pipe(Effect.forkChild);
+    yield* Deferred.succeed(
+      closed,
+      new ConnectionTransientError({ reason: "transport", detail: "The socket closed." }),
+    );
+    yield* TestClock.adjust("1 second");
+    yield* Fiber.join(reconnected);
+
+    expect(options[1]?.cooledDownRouteIds?.has(connectionRouteId(LAN))).toBe(true);
   }),
 );
