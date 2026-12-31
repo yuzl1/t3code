@@ -6,6 +6,7 @@ import {
   normalizeHostname,
 } from "@t3tools/shared/hostClassification";
 import { parseUrl } from "@t3tools/shared/url";
+import { HOST_IDENTITY_FINGERPRINT_PATTERN } from "@t3tools/contracts/hostProof";
 import type { DesktopSshEnvironmentTarget } from "@t3tools/contracts/ipc";
 import type { DirectTlsTrust, ServerDirectEndpointKind } from "@t3tools/contracts/server";
 import * as Option from "effect/Option";
@@ -44,6 +45,8 @@ export type ConnectionRouteKind =
 
 export const RELAY_ROUTE_ID = "relay";
 
+const HOST_CREDENTIAL_ID_PREFIX = "host:";
+
 export function connectionRouteId(target: ConnectionTarget): string {
   switch (target._tag) {
     case "PrimaryConnectionTarget":
@@ -66,7 +69,12 @@ export function entryWithRoutes(
   entry: ConnectionCatalogEntry,
   routes: ReadonlyArray<ConnectionRoute>,
 ): ConnectionCatalogEntry {
-  const [first, ...rest] = routes;
+  const inherited = routesHostKeyFingerprint(routes);
+  const filled =
+    inherited === undefined
+      ? routes
+      : routes.map((route) => routeWithInheritedHostKey(route, inherited));
+  const [first, ...rest] = filled;
   if (first === undefined) {
     throw new Error("A saved environment needs at least one route.");
   }
@@ -79,11 +87,18 @@ export function entryWithRoutes(
   };
 }
 
+/**
+ * One attempt carries only the route it dials, so it must still see the host key
+ * the environment's other routes prove: an HTTPS route that lost its pin falls
+ * back to the platform's TLS trust, which no self-signed host can pass.
+ */
 export function routeEntry(
   entry: ConnectionCatalogEntry,
   route: ConnectionRoute,
 ): ConnectionCatalogEntry {
-  return entryWithRoutes(entry, [route]);
+  const inherited = routesHostKeyFingerprint([...connectionRoutes(entry), route]);
+  const dialled = inherited === undefined ? route : routeWithInheritedHostKey(route, inherited);
+  return entryWithRoutes(entry, [dialled]);
 }
 
 function targetWithLabel(target: ConnectionTarget, label: string): ConnectionTarget {
@@ -146,7 +161,7 @@ export function hostCredentialConnectionId(
   environmentId: string,
   hostKeyFingerprint: string,
 ): string {
-  return `host:${environmentId}:${hostKeyFingerprint}`;
+  return `${HOST_CREDENTIAL_ID_PREFIX}${environmentId}:${hostKeyFingerprint}`;
 }
 
 export function bearerConnectionId(
@@ -183,13 +198,59 @@ export function credentialIdForConnection(
 export function entryHostKeyFingerprint(
   entry: Pick<ConnectionCatalogEntry, "target" | "profile" | "alternateRoutes">,
 ): string | undefined {
-  for (const route of connectionRoutes(entry)) {
-    const profile = Option.getOrNull(route.profile);
-    if (profile?._tag === "BearerConnectionProfile" && profile.hostKeyFingerprint !== undefined) {
-      return profile.hostKeyFingerprint;
-    }
+  return routesHostKeyFingerprint(connectionRoutes(entry));
+}
+
+/**
+ * The key a saved connection id already names, as `bearer…@host:<env>:<key>` and
+ * `learned…@host:<env>:<key>` spell it. A profile can lose its pin; its id cannot.
+ */
+export function connectionIdHostKeyFingerprint(connectionId: string): string | undefined {
+  const suffix = `@${HOST_CREDENTIAL_ID_PREFIX}`;
+  const at = connectionId.lastIndexOf(suffix);
+  if (at === -1) return undefined;
+  const [, environmentId, hostKeyFingerprint] = connectionId.slice(at + 1).split(":");
+  if (environmentId === undefined || hostKeyFingerprint === undefined) return undefined;
+  if (!HOST_IDENTITY_FINGERPRINT_PATTERN.test(hostKeyFingerprint)) return undefined;
+  return hostKeyFingerprint;
+}
+
+export function routeHostKeyFingerprint(route: ConnectionRoute): string | undefined {
+  const profile = Option.getOrNull(route.profile);
+  if (profile?._tag === "BearerConnectionProfile" && profile.hostKeyFingerprint !== undefined) {
+    return profile.hostKeyFingerprint;
+  }
+  return connectionIdHostKeyFingerprint(connectionRouteId(route.target));
+}
+
+/** Every route of one environment reaches the same host, so all of them share its key. */
+export function routesHostKeyFingerprint(
+  routes: ReadonlyArray<ConnectionRoute>,
+): string | undefined {
+  for (const route of routes) {
+    const hostKeyFingerprint = routeHostKeyFingerprint(route);
+    if (hostKeyFingerprint !== undefined) return hostKeyFingerprint;
   }
   return undefined;
+}
+
+/**
+ * Plain HTTP keeps its profile unchanged on purpose: a pinned host may only dial
+ * TLS or loopback, and a LAN address that answered unauthenticated proves nothing.
+ */
+export function routeWithInheritedHostKey(
+  route: ConnectionRoute,
+  hostKeyFingerprint: string,
+): ConnectionRoute {
+  const profile = Option.getOrNull(route.profile);
+  if (profile?._tag !== "BearerConnectionProfile") return route;
+  if (profile.hostKeyFingerprint !== undefined) return route;
+  if (!profile.httpBaseUrl.startsWith("https:")) return route;
+  if (profile.environmentId !== route.target.environmentId) return route;
+  return {
+    ...route,
+    profile: Option.some(new BearerConnectionProfile({ ...profile, hostKeyFingerprint })),
+  };
 }
 
 export function connectionRouteKind(route: ConnectionRoute): ConnectionRouteKind {

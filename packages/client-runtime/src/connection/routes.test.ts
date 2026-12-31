@@ -14,22 +14,27 @@ import {
 import { pullRequestRoutingConnectionKey } from "./pullRequestRoutingPermissions.ts";
 import { BearerConnectionTarget, RelayConnectionTarget } from "./model.ts";
 import {
+  bearerConnectionId,
   canEditRouteAddress,
+  connectionIdHostKeyFingerprint,
   connectionRouteId,
   connectionRouteKind,
   connectionRouteLabelText,
   credentialConnectionId,
   credentialIdForRoute,
   directServiceKey,
-  insertRoute,
   entryWithRoutes,
+  hostCredentialConnectionId,
+  insertRoute,
+  isDirectUploadConnection,
   mergeLearnedRoutes,
   mergeVerifiedDiscoveredRoutes,
   normalizeConnectAddress,
   rememberRouteTlsTrust,
-  isDirectUploadConnection,
+  routeEntry,
   routeKeepsItsHost,
   routesAfterRemoving,
+  routeWithInheritedHostKey,
   sendsTokenInClear,
   upsertRoute,
   usableRoutes,
@@ -906,5 +911,96 @@ describe("verified discovered routes", () => {
         ],
       }),
     ).toBeNull();
+  });
+});
+
+describe("one host key per environment", () => {
+  const HOST_KEY_HEX = "95b99fb3".repeat(8);
+  const OTHER_KEY_HEX = "1a".repeat(32);
+  const profileOf = (route: ConnectionRoute) =>
+    Option.getOrThrow(route.profile) as BearerConnectionProfile;
+  const entryFor = (route: ConnectionRoute): ConnectionCatalogEntry => ({
+    target: route.target,
+    profile: route.profile,
+    enabled: true,
+  });
+  const httpsLan = (id: string) => direct(id, "https://10.0.0.42:7455/");
+
+  it("reads the key a saved connection id names", () => {
+    expect(
+      connectionIdHostKeyFingerprint(
+        bearerConnectionId(ENVIRONMENT_ID, "https://10.0.0.42:7455/", HOST_KEY_HEX),
+      ),
+    ).toBe(HOST_KEY_HEX);
+    expect(
+      connectionIdHostKeyFingerprint(
+        bearerConnectionId(ENVIRONMENT_ID, "https://10.0.0.42:7455/", HOST_KEY_HEX, {
+          serviceInterface: "en0",
+        }),
+      ),
+    ).toBe(HOST_KEY_HEX);
+    expect(
+      connectionIdHostKeyFingerprint(hostCredentialConnectionId(ENVIRONMENT_ID, HOST_KEY_HEX)),
+    ).toBeUndefined();
+    expect(connectionIdHostKeyFingerprint("lan")).toBeUndefined();
+    expect(
+      connectionIdHostKeyFingerprint(
+        `bearer:${ENVIRONMENT_ID}:https://10.0.0.42:7455/@host:x:not-hex`,
+      ),
+    ).toBeUndefined();
+  });
+
+  it("gives an unpinned HTTPS route the key its sibling route proved", () => {
+    const paired = withProfile(LAN, { hostKeyFingerprint: HOST_KEY_HEX });
+    const discovered = httpsLan(`bearer:${ENVIRONMENT_ID}:https://10.0.0.42:7455`);
+    const entry = entryWithRoutes(entryFor(paired), [paired, discovered]);
+    const alternate = entry.alternateRoutes![0]!;
+    expect(profileOf(alternate).hostKeyFingerprint).toBe(HOST_KEY_HEX);
+    // The pin arrives without a trust decision, so platform trust is still tried first.
+    expect(profileOf(alternate).tlsTrust).toBeUndefined();
+    expect(resolveRouteTlsTrustCandidates(profileOf(alternate))).toEqual([
+      "system-ca",
+      "pinned-host",
+    ]);
+  });
+
+  it("gives an attempt the key of a route it is not dialling", () => {
+    const paired = withProfile(LAN, { hostKeyFingerprint: HOST_KEY_HEX });
+    const discovered = httpsLan(`bearer:${ENVIRONMENT_ID}:https://10.0.0.42:7455`);
+    const entry = entryWithRoutes(entryFor(paired), [paired, discovered]);
+    const attempt = routeEntry(entry, discovered);
+    expect(profileOf({ target: attempt.target, profile: attempt.profile }).hostKeyFingerprint).toBe(
+      HOST_KEY_HEX,
+    );
+    expect(attempt.alternateRoutes).toBeUndefined();
+  });
+
+  it("gives a lone route the key its own connection id names", () => {
+    const id = bearerConnectionId(ENVIRONMENT_ID, "https://10.0.0.42:7455/", HOST_KEY_HEX);
+    const relaunched = httpsLan(id);
+    const entry = entryWithRoutes(entryFor(relaunched), [relaunched]);
+    expect(profileOf({ target: entry.target, profile: entry.profile }).hostKeyFingerprint).toBe(
+      HOST_KEY_HEX,
+    );
+    expect(profileOf({ target: entry.target, profile: entry.profile }).connectionId).toBe(id);
+  });
+
+  it("leaves plain HTTP, pinned hosts and other environments alone", () => {
+    const pinned = withProfile(httpsLan("pinned"), { hostKeyFingerprint: OTHER_KEY_HEX });
+    const entry = entryWithRoutes(entryFor(pinned), [pinned]);
+    expect(routeEntry(entry, LAN).profile).toBe(LAN.profile);
+    expect(routeEntry(entry, pinned).profile).toBe(pinned.profile);
+    const foreign = httpsLan("foreign");
+    const foreignProfile = profileOf(foreign);
+    const otherEnvironment = {
+      target: foreign.target,
+      profile: Option.some(
+        new BearerConnectionProfile({
+          ...foreignProfile,
+          environmentId: EnvironmentId.make("another-environment"),
+        }),
+      ),
+    };
+    expect(routeWithInheritedHostKey(otherEnvironment, HOST_KEY_HEX)).toBe(otherEnvironment);
   });
 });
