@@ -188,6 +188,21 @@ export const makeEnvironmentHttpApiUrlBuilder = (httpBaseUrl: string) => {
   return builder;
 };
 
+/**
+ * The transport's own failure text. On a phone the dial happens in a native
+ * client whose rejection says why (an unusable recorded interface, a certificate
+ * mismatch); `String(cause)` only repeats "Transport error", which reaches the
+ * user as no diagnosis at all.
+ */
+const transportFailureDetail = (cause: unknown): string | undefined => {
+  if (!HttpClientError.isHttpClientError(cause)) return undefined;
+  const reason = cause.reason;
+  const nested = "cause" in reason ? reason.cause : undefined;
+  const text = nested instanceof Error ? nested.message : typeof nested === "string" ? nested : "";
+  const trimmed = text.trim();
+  return trimmed === "" || trimmed === String(cause) ? undefined : trimmed;
+};
+
 const failRemoteRequest = (
   requestUrl: string,
   cause: unknown,
@@ -227,10 +242,12 @@ const failRemoteRequest = (
       }),
     );
   }
+  const detail = transportFailureDetail(cause);
+  const causeText = detail === undefined ? String(cause) : `${String(cause)}: ${detail}`;
   return Effect.fail(
     new RemoteEnvironmentAuthFetchError({
       ...translatableMessage(
-        msg`Failed to fetch remote environment endpoint ${{ url: requestUrl }} (${{ cause: String(cause) }}).`,
+        msg`Failed to fetch remote environment endpoint ${{ url: requestUrl }} (${{ cause: causeText }}).`,
       ),
       cause,
     }),

@@ -278,8 +278,10 @@ export function isNearbyAddress(httpBaseUrl: string): boolean {
 const ROUTE_KIND_RANK: Record<ConnectionRouteKind, number> = {
   loopback: 0,
   usb: 1,
-  awdl: 2,
-  lan: 3,
+  // A LAN route is the normal way home; AWDL is a peer-to-peer link that only
+  // answers while both devices are awake and near each other.
+  lan: 2,
+  awdl: 3,
   tailnet: 4,
   vpn: 5,
   remote: 6,

@@ -301,19 +301,28 @@ private final class T3PathProbe: @unchecked Sendable {
   }
 }
 
+private func t3LanInterface(in interfaces: [NWInterface]) -> NWInterface? {
+  interfaces.first(where: { $0.type == .wifi })
+    ?? interfaces.first(where: { $0.type == .wiredEthernet })
+}
+
 private func t3Interface(for route: T3DirectRoute) async throws -> NWInterface? {
-  guard !route.serviceInterface.isEmpty || route.transport == "awdl" || route.transport == "usb"
-  else { return nil }
+  // AWDL and USB only work on the interface they name; LAN works on whatever
+  // local network the device is on, so a stale recorded name must not block it.
+  let strict = route.transport == "awdl" || route.transport == "usb"
+  guard !route.serviceInterface.isEmpty || strict else { return nil }
   guard let path = await T3PathProbe().run() else {
-    if !route.serviceInterface.isEmpty || route.transport == "awdl" || route.transport == "usb" {
+    if strict {
       throw T3DirectTransportError.unsupportedRoute(
         "The selected local network interface is unavailable.")
     }
+    // Without a path report the system-chosen interface is the best guess.
     return nil
   }
   let interfaces = path.availableInterfaces
   if !route.serviceInterface.isEmpty {
     guard let exact = interfaces.first(where: { $0.name == route.serviceInterface }) else {
+      if route.transport == "lan" { return t3LanInterface(in: interfaces) }
       throw T3DirectTransportError.unsupportedRoute(
         "The selected local network interface is unavailable.")
     }
@@ -322,8 +331,7 @@ private func t3Interface(for route: T3DirectRoute) async throws -> NWInterface? 
         "The selected local network interface is not an AWDL link.")
     }
     if route.transport == "lan" && t3IsAwdlInterface(exact.name) {
-      throw T3DirectTransportError.unsupportedRoute(
-        "The selected local network interface is not a LAN link.")
+      return t3LanInterface(in: interfaces)
     }
     if route.transport == "usb" && exact.type != .wiredEthernet {
       throw T3DirectTransportError.unsupportedRoute(
@@ -345,8 +353,7 @@ private func t3Interface(for route: T3DirectRoute) async throws -> NWInterface? 
     }
     return usb
   case "lan":
-    return interfaces.first(where: { $0.type == .wifi })
-      ?? interfaces.first(where: { $0.type == .wiredEthernet })
+    return t3LanInterface(in: interfaces)
   default:
     return nil
   }
@@ -360,6 +367,10 @@ private func t3Interface(for route: T3DirectRoute) async throws -> NWInterface? 
  * snapshot of where the host was when the client last learned the route. That
  * snapshot goes stale as soon as either side changes network, which used to
  * leave the client dialing an address that no longer exists.
+ *
+ * A stale service instance name strands a LAN route the same way, so the
+ * advertised host name (also resolved fresh, straight from mDNS) and the
+ * recorded address both follow it.
  */
 private func t3Endpoints(for route: T3DirectRoute, url: URL, interface: NWInterface?) throws
   -> [NWEndpoint]
@@ -387,8 +398,10 @@ private func t3Endpoints(for route: T3DirectRoute, url: URL, interface: NWInterf
     // address is the only endpoint that honours it.
     endpoints = [address, service].compactMap { $0 }
   } else if let service {
-    // The service record already carries the name, resolved fresh.
-    endpoints = [service, address].compactMap { $0 }
+    // The service record already carries the name, resolved fresh, but its
+    // instance name can outlive the directory entry; the host name and the
+    // recorded address are the fallbacks that keep the route reachable.
+    endpoints = [service, namedHost, address].compactMap { $0 }
   } else {
     endpoints = [namedHost, address].compactMap { $0 }
   }

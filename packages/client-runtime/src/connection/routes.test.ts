@@ -692,8 +692,8 @@ describe("verified discovered routes", () => {
     })!;
     expect(ids(routes)).toEqual([
       "usb",
-      "awdl",
       `learned:${ENVIRONMENT_ID}:https://10.0.0.42:7455@host:${ENVIRONMENT_ID}:${HOST_KEY}`,
+      "awdl",
       "remote",
       "relay",
     ]);
