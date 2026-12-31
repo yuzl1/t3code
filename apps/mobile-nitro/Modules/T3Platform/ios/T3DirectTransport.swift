@@ -352,49 +352,124 @@ private func t3Interface(for route: T3DirectRoute) async throws -> NWInterface? 
   }
 }
 
-private func t3Endpoint(for route: T3DirectRoute, url: URL, interface: NWInterface?) throws
-  -> NWEndpoint
+/**
+ * Endpoints for one route, best first.
+ *
+ * A bonjour-listed host is dialed by its service identity first: the name is
+ * resolved again on every attempt, while the recorded `connectAddress` is a
+ * snapshot of where the host was when the client last learned the route. That
+ * snapshot goes stale as soon as either side changes network, which used to
+ * leave the client dialing an address that no longer exists.
+ */
+private func t3Endpoints(for route: T3DirectRoute, url: URL, interface: NWInterface?) throws
+  -> [NWEndpoint]
 {
-  let portNumber = url.port ?? (url.scheme?.lowercased() == "https" ? 443 : 80)
+  let scheme = url.scheme?.lowercased()
+  let portNumber = url.port ?? (scheme == "https" || scheme == "wss" ? 443 : 80)
   guard let port = NWEndpoint.Port(rawValue: UInt16(portNumber)) else {
     throw T3DirectTransportError.invalidURL
   }
-  if !route.connectAddress.isEmpty {
-    guard let connectHost = t3CleanConnectAddress(route.connectAddress) else {
-      throw T3DirectTransportError.invalidTarget
-    }
-    if let percent = route.connectAddress.firstIndex(of: "%") {
-      let scope = String(route.connectAddress[route.connectAddress.index(after: percent)...])
-      if let interface, scope != interface.name {
-        throw T3DirectTransportError.unsupportedRoute(
-          "The direct address scope does not match the selected local interface.")
-      }
-    }
-    if route.transport == "awdl" {
-      guard t3IsAwdlInterface(route.serviceInterface),
-        t3IsIPv6LinkLocal(route.connectAddress)
-      else {
-        throw T3DirectTransportError.unsupportedRoute(
-          "The AWDL route requires an AWDL interface and an IPv6 link-local address.")
-      }
-    }
-    return .hostPort(host: NWEndpoint.Host(connectHost), port: port)
+  var address: NWEndpoint?
+  var addressError: Error?
+  do {
+    address = try t3AddressEndpoint(for: route, port: port, interface: interface)
+  } catch {
+    addressError = error
   }
-  if !route.serviceName.isEmpty && !route.serviceType.isEmpty {
-    let domainBase = route.serviceDomain.trimmingCharacters(in: CharacterSet(charactersIn: "."))
-    let domain = domainBase.isEmpty ? "local." : "\(domainBase)."
-    let type = route.serviceType.hasSuffix(".") ? route.serviceType : "\(route.serviceType)."
-    return .service(
-      name: route.serviceName,
-      type: type,
-      domain: domain,
-      interface: interface
-    )
+  let service = t3ServiceEndpoint(for: route, interface: interface)
+  let namedHost = url.host.flatMap { host -> NWEndpoint? in
+    guard !host.isEmpty, !t3IsAddressLiteral(host) else { return nil }
+    return .hostPort(host: NWEndpoint.Host(host), port: port)
   }
-  guard let host = url.host, !host.isEmpty else {
-    throw T3DirectTransportError.invalidURL
+  var endpoints: [NWEndpoint]
+  if route.transport == "awdl" || route.transport == "usb" {
+    // These transports only work on the interface they name, so the recorded
+    // address is the only endpoint that honours it.
+    endpoints = [address, service].compactMap { $0 }
+  } else if let service {
+    // The service record already carries the name, resolved fresh.
+    endpoints = [service, address].compactMap { $0 }
+  } else {
+    endpoints = [namedHost, address].compactMap { $0 }
   }
-  return .hostPort(host: NWEndpoint.Host(host), port: port)
+  var unique: [NWEndpoint] = []
+  for endpoint in endpoints where !unique.contains(where: { "\($0)" == "\(endpoint)" }) {
+    unique.append(endpoint)
+  }
+  guard !unique.isEmpty else {
+    throw addressError ?? T3DirectTransportError.invalidURL
+  }
+  return unique
+}
+
+private func t3IsAddressLiteral(_ host: String) -> Bool {
+  host.contains(":") || host.allSatisfy({ $0.isNumber || $0 == "." })
+}
+
+private func t3ServiceEndpoint(for route: T3DirectRoute, interface: NWInterface?) -> NWEndpoint? {
+  guard !route.serviceName.isEmpty, !route.serviceType.isEmpty else { return nil }
+  let domainBase = route.serviceDomain.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+  let domain = domainBase.isEmpty ? "local." : "\(domainBase)."
+  let type = route.serviceType.hasSuffix(".") ? route.serviceType : "\(route.serviceType)."
+  return .service(
+    name: route.serviceName,
+    type: type,
+    domain: domain,
+    interface: interface
+  )
+}
+
+private func t3AddressEndpoint(
+  for route: T3DirectRoute,
+  port: NWEndpoint.Port,
+  interface: NWInterface?
+) throws -> NWEndpoint? {
+  guard !route.connectAddress.isEmpty else { return nil }
+  guard let connectHost = t3CleanConnectAddress(route.connectAddress) else {
+    throw T3DirectTransportError.invalidTarget
+  }
+  if let percent = route.connectAddress.firstIndex(of: "%") {
+    let scope = String(route.connectAddress[route.connectAddress.index(after: percent)...])
+    if let interface, scope != interface.name {
+      throw T3DirectTransportError.unsupportedRoute(
+        "The direct address scope does not match the selected local interface.")
+    }
+  }
+  if route.transport == "awdl" {
+    guard t3IsAwdlInterface(route.serviceInterface),
+      t3IsIPv6LinkLocal(route.connectAddress)
+    else {
+      throw T3DirectTransportError.unsupportedRoute(
+        "The AWDL route requires an AWDL interface and an IPv6 link-local address.")
+    }
+  }
+  return .hostPort(host: NWEndpoint.Host(connectHost), port: port)
+}
+
+/**
+ * Open the first endpoint that accepts a connection. Only the connect phase
+ * moves on to the next endpoint, so a request is never sent twice.
+ *
+ * The leading attempts stay well inside the client's 2.5s route check, so a
+ * stale first endpoint still leaves room for the next one to answer.
+ */
+private func t3OpenAny(_ endpoints: [NWEndpoint], parameters: NWParameters) async throws
+  -> T3NWConnection
+{
+  var lastError: Error = T3DirectTransportError.invalidURL
+  for (index, endpoint) in endpoints.enumerated() {
+    let isLast = index == endpoints.count - 1
+    do {
+      return try await T3NWConnection.open(
+        endpoint: endpoint,
+        parameters: parameters,
+        timeout: isLast ? 10 : 1
+      )
+    } catch {
+      lastError = error
+    }
+  }
+  throw lastError
 }
 
 private func t3CleanHost(_ value: String) -> String? {
@@ -763,13 +838,13 @@ enum T3DirectTransport {
       throw T3DirectTransportError.unsupportedRoute(
         "The AWDL interface is unavailable on this device or network path.")
     }
-    let endpoint = try t3Endpoint(for: request.route, url: url, interface: interface)
+    let endpoints = try t3Endpoints(for: request.route, url: url, interface: interface)
     let parameters = try t3DirectParameters(
       for: request.route,
       interface: interface,
       serverName: t3TLSName(for: url.host)
     )
-    let connection = try await T3NWConnection.open(endpoint: endpoint, parameters: parameters)
+    let connection = try await t3OpenAny(endpoints, parameters: parameters)
     defer { connection.cancel() }
 
     let path = url.path.isEmpty ? "/" : url.path
@@ -1191,13 +1266,13 @@ final class T3DirectWebSocket: @unchecked Sendable {
       throw T3DirectTransportError.unsupportedRoute(
         "The AWDL interface is unavailable on this device or network path.")
     }
-    let endpoint = try t3Endpoint(for: route, url: url, interface: interface)
+    let endpoints = try t3Endpoints(for: route, url: url, interface: interface)
     let parameters = try t3DirectParameters(
       for: route,
       interface: interface,
       serverName: t3TLSName(for: host)
     )
-    let openedConnection = try await T3NWConnection.open(endpoint: endpoint, parameters: parameters)
+    let openedConnection = try await t3OpenAny(endpoints, parameters: parameters)
     lock.withLock {
       connection = openedConnection
     }
